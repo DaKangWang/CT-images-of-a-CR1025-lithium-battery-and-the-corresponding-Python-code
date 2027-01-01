@@ -1,0 +1,410 @@
+import cv2
+import numpy as np
+import matplotlib
+import matplotlib.pyplot as plt
+from matplotlib import font_manager
+from matplotlib.widgets import Slider, Button
+from pathlib import Path
+
+
+# ==================== 文字化け対策（日本語/中国語フォント設定） ====================
+def setup_japanese_font():
+    candidates = [
+        'Microsoft YaHei', 'SimHei', 'MS Gothic', 'Meiryo', 'Yu Gothic',
+        'Yu Gothic UI', 'MS Mincho', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN',
+        'PingFang SC', 'Arial Unicode MS', 'Noto Sans CJK JP', 'Noto Sans JP',
+        'Noto Sans SC', 'Source Han Sans JP', 'Source Han Sans SC',
+        'WenQuanYi Micro Hei', 'WenQuanYi Zen Hei',
+    ]
+    installed = {f.name for f in font_manager.fontManager.ttflist}
+    found = [c for c in candidates if c in installed]
+
+    if not found:
+        keywords = ('gothic', 'mincho', 'hei', 'song', 'yahei', 'meiryo',
+                    'noto sans cjk', 'noto sans jp', 'noto sans sc', 'cjk')
+        found = [f.name for f in font_manager.fontManager.ttflist
+                 if any(k in f.name.lower() for k in keywords)]
+        found = sorted(set(found))
+
+    if not found:
+        print("[警告] 日本語/中国語フォントが見つかりません。文字化けする可能性があります。")
+
+    matplotlib.rcParams['font.family'] = 'sans-serif'
+    matplotlib.rcParams['font.sans-serif'] = found + ['DejaVu Sans', 'Arial']
+    matplotlib.rcParams['axes.unicode_minus'] = False
+    matplotlib.rcParams['figure.autolayout'] = False
+    return found
+
+
+FOUND_FONTS = setup_japanese_font()
+
+# ==================== 設定 ====================
+# ★ 変更①：5 状態に拡張
+STATES = [
+    'fresh',
+    'discharged-15h',
+    'discharged-30h',
+    'discharged-45h',
+    'discharged-80h',
+]
+STATE_FOLDERS = {
+    'fresh': 'fresh',
+    'discharged-15h': 'discharged-15h',
+    'discharged-30h': 'discharged-30h',
+    'discharged-45h': 'discharged-45h',
+    'discharged-80h': 'discharged-80h',
+}
+IMAGE_FILENAME = "ct_0016.bmp"
+RESULT_DIR = Path("result_color_profiles")
+
+HORIZONTAL_FRACTION = 2 / 3
+VERTICAL_FRACTION = 1 / 3
+
+# ★ 変更③：CT 画像の実測ピクセルピッチ = 0.1 mm/px
+PIXEL_TO_MM = 0.1
+UPSCALE_FACTOR = 10
+
+ENERGY_MIN = 40.0
+ENERGY_MAX = 100.0
+COLOR_VMIN = 0.0
+COLOR_VMAX = 4.0
+
+SAVE_INDIVIDUAL = True
+SHOW_FIGURES = True
+
+LABEL_ATTEN = r'減衰係数 (cm$^{-1}$)'
+
+
+# ==================== 画像調整 UI (回転＋左右平移＋上下平移) ====================
+class Adjuster:
+    def __init__(self, image, title="画像調整"):
+        self.original_image = image.astype(np.float64)
+        self.angle = 0.0
+        self.shift_x = 0
+        self.shift_y = 0
+        self.result = (0.0, 0, 0)  # (angle, shift_x, shift_y)
+        self._closed = False
+
+        # ウィンドウを縦に少し拡げて 3 スライダー + ボタンを配置
+        self.fig = plt.figure(figsize=(8, 10.5))
+        self.ax = self.fig.add_axes([0.05, 0.30, 0.90, 0.64])
+
+        # スライダー・ボタンの axes
+        self.ax_slider_angle = self.fig.add_axes([0.20, 0.20, 0.60, 0.035])
+        self.ax_slider_shift_x = self.fig.add_axes([0.20, 0.13, 0.60, 0.035])
+        self.ax_slider_shift_y = self.fig.add_axes([0.20, 0.06, 0.60, 0.035])
+        self.ax_ok = self.fig.add_axes([0.35, 0.01, 0.30, 0.035])
+
+        self.im = self.ax.imshow(self.original_image, cmap='gray', interpolation='bicubic')
+        self.ax.set_title(
+            f"{title}\nスライダーで回転・左右/上下位置を調整 → 「✅ 確定」",
+            fontsize=11)
+        self.ax.axis('off')
+
+        # 回転
+        self.slider_angle = Slider(
+            self.ax_slider_angle, '回転 (°)', -90.0, 90.0, valinit=0.0, valstep=0.5)
+        self.slider_angle.on_changed(self._update_image)
+
+        # 左右平移
+        self.slider_shift_x = Slider(
+            self.ax_slider_shift_x, '左右平移 (px)', -50, 50, valinit=0, valstep=1)
+        self.slider_shift_x.on_changed(self._update_image)
+
+        # ★ 変更②：上下平移
+        self.slider_shift_y = Slider(
+            self.ax_slider_shift_y, '上下平移 (px)', -50, 50, valinit=0, valstep=1)
+        self.slider_shift_y.on_changed(self._update_image)
+
+        self.btn_ok = Button(self.ax_ok, '✅ 確定', color='lightgreen', hovercolor='lime')
+        self.btn_ok.on_clicked(lambda e: self._confirm())
+
+        self.fig.canvas.mpl_connect('close_event', self._on_close)
+
+    def _update_image(self, val=None):
+        self.angle = self.slider_angle.val
+        self.shift_x = int(self.slider_shift_x.val)
+        self.shift_y = int(self.slider_shift_y.val)
+
+        rotated = self._rotate_image(self.original_image, self.angle)
+        processed = rotated
+
+        # 左右 → axis=1
+        if self.shift_x != 0:
+            processed = np.roll(processed, self.shift_x, axis=1)
+        # 上下 → axis=0
+        if self.shift_y != 0:
+            processed = np.roll(processed, self.shift_y, axis=0)
+
+        self.im.set_data(processed)
+        self.fig.canvas.draw_idle()
+
+    def _rotate_image(self, img, angle):
+        if abs(angle) < 1e-6:
+            return img
+        h, w = img.shape
+        center = (w / 2.0, h / 2.0)
+        M = cv2.getRotationMatrix2D(center, angle, 1.0)
+        rotated = cv2.warpAffine(
+            img.astype(np.float32), M, (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0
+        )
+        return rotated.astype(img.dtype)
+
+    def _confirm(self):
+        self.result = (
+            float(self.slider_angle.val),
+            int(self.slider_shift_x.val),
+            int(self.slider_shift_y.val),
+        )
+        self._closed = True
+        print(f"✅ 確定: 回転 {self.result[0]:.2f}°, 左右 {self.result[1]} px, 上下 {self.result[2]} px")
+        plt.close(self.fig)
+
+    def _on_close(self, event):
+        if self._closed: return
+        self._closed = True
+        self.result = (
+            float(self.slider_angle.val),
+            int(self.slider_shift_x.val),
+            int(self.slider_shift_y.val),
+        )
+        print(f"✅ ウィンドウ閉で自動確定: 回転 {self.result[0]:.2f}°, 左右 {self.result[1]} px, 上下 {self.result[2]} px")
+
+    def show(self):
+        plt.show(block=True)
+        return self.result
+
+
+def apply_transformations(image, angle, shift_x=0, shift_y=0):
+    """外部応用変換：回転 → 左右平移 → 上下平移"""
+    if angle is not None and abs(angle) > 1e-6:
+        h, w = image.shape
+        center = (w / 2.0, h / 2.0)
+        M = cv2.getRotationMatrix2D(center, angle, 1.0)
+        image = cv2.warpAffine(
+            image.astype(np.float32), M, (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0
+        ).astype(image.dtype)
+
+    if shift_x is not None and shift_x != 0:
+        image = np.roll(image, shift_x, axis=1)
+
+    if shift_y is not None and shift_y != 0:
+        image = np.roll(image, shift_y, axis=0)
+
+    return image
+
+
+# ==================== 基本処理 ====================
+def load_bmp_as_grayscale(filepath):
+    img = cv2.imread(str(filepath), cv2.IMREAD_UNCHANGED)
+    if img is None:
+        raise FileNotFoundError(f"画像を読み込めません: {filepath}")
+    if len(img.shape) == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    return img.astype(np.float64)
+
+
+def fixed_roi(image, horiz_frac=HORIZONTAL_FRACTION, vert_frac=VERTICAL_FRACTION):
+    h, w = image.shape
+    x_margin = int(w * (1 - horiz_frac) / 2)
+    y_margin = int(h * (1 - vert_frac) / 2)
+    x_min, x_max = x_margin, w - x_margin - 1
+    y_min, y_max = y_margin, h - y_margin - 1
+    return (x_min, x_max, y_min, y_max)
+
+
+def compute_line_profile(image, roi):
+    x_min, x_max, y_min, y_max = roi
+    profile = np.mean(image[y_min:y_max + 1, x_min:x_max + 1], axis=0)
+    x_pixels = np.arange(x_min, x_max + 1)
+    z_mm = x_pixels * PIXEL_TO_MM
+    return profile, z_mm
+
+
+def upsample_profile(profile, z_mm, upscale_factor):
+    if upscale_factor <= 1:
+        return profile, z_mm
+    n_orig = len(profile)
+    n_new = n_orig * upscale_factor
+    z_new = np.linspace(z_mm[0], z_mm[-1], n_new)
+    profile_new = np.interp(z_new, z_mm, profile)
+    return profile_new, z_new
+
+
+def plot_color_strip_smooth(profile, z_mm, ax, state, global_vmin, global_vmax,
+                            global_zmin, global_zmax, label=LABEL_ATTEN, upscale=UPSCALE_FACTOR):
+    profile_smooth, z_smooth = upsample_profile(profile, z_mm, upscale)
+    height = int(ENERGY_MAX - ENERGY_MIN)
+    color_strip = np.tile(profile_smooth, (height, 1))
+
+    im = ax.imshow(color_strip, aspect='auto', cmap='jet', vmin=global_vmin, vmax=global_vmax,
+                   extent=[z_smooth[0], z_smooth[-1], ENERGY_MIN, ENERGY_MAX],
+                   interpolation='bilinear')
+
+    ax.set_xlabel('Z Position (mm)')
+    ax.set_ylabel('Energy (keV)')
+    ax.set_yticks([40, 60, 80, 100])
+    ax.set_xlim(global_zmin, global_zmax)
+    ax.set_ylim(ENERGY_MIN, ENERGY_MAX)
+    ax.set_title(f'{state} 状態', pad=8)
+
+    cbar = plt.colorbar(im, ax=ax, orientation='vertical', pad=0.02)
+    cbar.set_label(label, fontsize=10)
+    cbar.ax.tick_params(labelsize=9)
+    return im
+
+
+def plot_line_profile(profile, z_mm, ax, state, global_vmin, global_vmax,
+                      global_zmin, global_zmax, label=LABEL_ATTEN):
+    ax.plot(z_mm, profile, 'b-', linewidth=2)
+    ax.set_xlabel('Z Position (mm)')
+    ax.set_ylabel(label)
+    ax.set_title(f'{state} 状態', pad=8)
+    ax.grid(True, linestyle='--', alpha=0.7)
+    ax.set_xlim(global_zmin, global_zmax)
+    ax.set_ylim(global_vmin, global_vmax)
+
+
+def save_ct_with_roi(image, roi, state, save_path):
+    x_min, x_max, y_min, y_max = roi
+    fig, ax = plt.subplots(num=f"{state} - CT (調整後)", figsize=(5, 5), constrained_layout=True)
+    ax.imshow(image, cmap='gray')
+    rect = plt.Rectangle((x_min, y_min), x_max - x_min, y_max - y_min,
+                         edgecolor='yellow', facecolor='none', linewidth=2)
+    ax.add_patch(rect)
+    ax.set_title(f'{state} 状態 (CT - 調整後)')
+    ax.axis('off')
+    fig.savefig(save_path, dpi=150, bbox_inches='tight')
+    if SHOW_FIGURES: plt.show(block=False)
+    return fig
+
+
+def main():
+    RESULT_DIR.mkdir(exist_ok=True)
+    data, img_dict, roi_dict = {}, {}, {}
+    figs_to_show = []
+
+    print("データを読み込み中... (各状態で回転・左右/上下位置調整を行います)")
+
+    # ==================== 1. 读取数据 & 交互式旋转/平移 ====================
+    for state in STATES:
+        folder = STATE_FOLDERS[state]
+        image_path = Path(folder) / IMAGE_FILENAME
+        if not image_path.exists():
+            print(f"警告: {image_path} が見つかりません。スキップします。")
+            data[state] = None
+            continue
+
+        img_raw = load_bmp_as_grayscale(image_path)
+
+        print(f"\n--- {state} の画像を調整してください ---")
+        adjuster = Adjuster(img_raw, title=f"{state} - 画像調整")
+        angle, shift_x, shift_y = adjuster.show()
+
+        # ★ 変更：3 引数で受け取る
+        img = apply_transformations(img_raw, angle, shift_x, shift_y)
+
+        roi = fixed_roi(img)
+        profile, z_mm = compute_line_profile(img, roi)
+
+        data[state] = (profile, z_mm)
+        img_dict[state] = img
+        roi_dict[state] = roi
+
+    # ==================== 2. 计算全局范围 ====================
+    global_vmin = COLOR_VMIN
+    global_vmax = COLOR_VMAX
+    global_zmin = float('inf')
+    global_zmax = float('-inf')
+
+    for state in STATES:
+        if data.get(state) is None: continue
+        profile, z_mm = data[state]
+        global_zmin = min(global_zmin, np.min(z_mm))
+        global_zmax = max(global_zmax, np.max(z_mm))
+        global_vmax = max(global_vmax, np.max(profile))
+
+    print(f"\n統一軸: X ({global_zmin:.2f}~{global_zmax:.2f} mm, pixel pitch={PIXEL_TO_MM} mm/px), "
+          f"Y ({ENERGY_MIN}~{ENERGY_MAX} keV), "
+          f"Colorbar ({global_vmin:.2f}~{global_vmax:.2f} cm-1)")
+
+    # ==================== 3. 输出每个状态单图 ====================
+    for state in STATES:
+        if data.get(state) is None: continue
+        profile, z_mm = data[state]
+        img = img_dict[state]
+        roi = roi_dict[state]
+
+        fig_ct = save_ct_with_roi(img, roi, state, RESULT_DIR / f"ct_image_{state}.png")
+        if SHOW_FIGURES: figs_to_show.append(fig_ct)
+
+        if SAVE_INDIVIDUAL:
+            fig, ax = plt.subplots(num=f"{state} - カラーバンド", figsize=(8, 4), constrained_layout=True)
+            plot_color_strip_smooth(profile, z_mm, ax, state,
+                                    global_vmin, global_vmax, global_zmin, global_zmax)
+            fig.savefig(RESULT_DIR / f"line_profile_{state}_colorstrip.png", dpi=150, bbox_inches='tight')
+            if SHOW_FIGURES: figs_to_show.append(fig)
+
+            fig, ax = plt.subplots(num=f"{state} - 折れ線", figsize=(6, 4), constrained_layout=True)
+            plot_line_profile(profile, z_mm, ax, state,
+                              global_vmin, global_vmax, global_zmin, global_zmax)
+            fig.savefig(RESULT_DIR / f"line_profile_{state}_line.png", dpi=150, bbox_inches='tight')
+            if SHOW_FIGURES: figs_to_show.append(fig)
+        print(f"{state} の単独図を保存しました。")
+
+    # ==================== 4. 输出汇总图 ====================
+    valid_states = [s for s in STATES if data.get(s) is not None]
+    n_states = len(valid_states)
+
+    if n_states > 0:
+        # 4.1 彩色带汇总图
+        fig_color, axes_color = plt.subplots(
+            n_states, 1, num="比較 - カラーバンド",
+            figsize=(8, 4 * n_states), sharex=True)
+        if n_states == 1: axes_color = [axes_color]
+
+        for ax, state in zip(axes_color, valid_states):
+            profile, z_mm = data[state]
+            plot_color_strip_smooth(profile, z_mm, ax, state,
+                                    global_vmin, global_vmax, global_zmin, global_zmax)
+
+        fig_color.suptitle('カラーバンド比較 (統一スケール)', fontsize=14)
+        fig_color.tight_layout(rect=[0, 0, 1, 0.96])
+        fig_color.savefig(RESULT_DIR / "combined_color_profile.png", dpi=150, bbox_inches='tight')
+        if SHOW_FIGURES: figs_to_show.append(fig_color)
+
+        # 4.2 折线图汇总图
+        fig_line, axes_line = plt.subplots(
+            n_states, 1, num="比較 - 折れ線",
+            figsize=(8, 3 * n_states), sharex=True)
+        if n_states == 1: axes_line = [axes_line]
+
+        for ax, state in zip(axes_line, valid_states):
+            profile, z_mm = data[state]
+            plot_line_profile(profile, z_mm, ax, state,
+                              global_vmin, global_vmax, global_zmin, global_zmax)
+
+        fig_line.suptitle('折れ線プロファイル比較 (統一スケール)', fontsize=14)
+        fig_line.tight_layout(rect=[0, 0, 1, 0.96])
+        fig_line.savefig(RESULT_DIR / "combined_line_profile.png", dpi=150, bbox_inches='tight')
+        if SHOW_FIGURES: figs_to_show.append(fig_line)
+
+        print("2 枚の比較まとめ図を保存しました。")
+
+    print(f"\n完了！すべての画像は {RESULT_DIR} フォルダに保存されました。")
+
+    # ==================== 5. 阻塞展示 ====================
+    if SHOW_FIGURES and figs_to_show:
+        print("画面にすべての図を表示します。（ウィンドウを閉じると終了します）")
+        try:
+            plt.show(block=True)
+        except KeyboardInterrupt:
+            print("\n[中断] 図の表示をスキップしました（ファイルは保存済み）")
+
+
+if __name__ == "__main__":
+    main()
