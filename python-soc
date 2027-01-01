@@ -1,0 +1,1370 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Scientific 5-State SOC Analysis Tool
+(Photon-Counting CT Energy-Bin Version + Physical Anchor + Energy-Bin Scatter + Histogram + Statistical Report)
+"""
+
+import os
+import numpy as np
+import cv2
+import matplotlib.pyplot as plt
+from matplotlib.widgets import Button, Slider
+from matplotlib.patches import Rectangle, FancyArrowPatch
+from pathlib import Path
+
+# ==================== Font Settings ====================
+plt.rcParams['font.sans-serif'] = [
+    'DejaVu Sans', 'Arial', 'Helvetica', 'Noto Sans', 'Liberation Sans',
+]
+plt.rcParams['axes.unicode_minus'] = False
+
+# ==================== Global Configuration ====================
+STATES = [
+    'fresh',            # 100%
+    'discharged-15h',   # ~75% (physical anchor)
+    'discharged-30h',   # ~50% (physical anchor)
+    'discharged-45h',   # ~25% (physical anchor)
+    'discharged-80h',   # 0%
+]
+
+STATE_FOLDERS = {
+    'fresh': 'fresh',
+    'discharged-15h': 'discharged-15h',
+    'discharged-30h': 'discharged-30h',
+    'discharged-45h': 'discharged-45h',
+    'discharged-80h': 'discharged-80h',
+}
+STATE_OUT_DIRS = {
+    'fresh': 'result_fresh',
+    'discharged-15h': 'result_discharged-15h',
+    'discharged-30h': 'result_discharged-30h',
+    'discharged-45h': 'result_discharged-45h',
+    'discharged-80h': 'result_discharged-80h',
+}
+
+LOW_ENERGY_INDICES = list(range(0, 7))
+HIGH_ENERGY_INDICES = list(range(7, 20))
+
+LOW_ENERGY_KEV_RANGE = (38.55, 63.04)
+HIGH_ENERGY_KEV_RANGE = (67.12, 116.10)
+LOW_ENERGY_BIN_LABEL = 'No.10–16'
+HIGH_ENERGY_BIN_LABEL = 'No.17–29'
+
+APPLY_SMOOTHING = True
+SMOOTHING_SIGMA = 0.5
+
+ROTATION_RANGE = 180.0
+ROTATION_STEP = 0.5
+SHIFT_RANGE = 50
+SHIFT_STEP = 1
+REF_SIZE = 121.0
+
+SUBTRACT_BACKGROUND = True
+USE_PHYSICAL_ANCHOR = True
+SHOW_FIGURES = True
+
+PHYSICAL_ANCHOR_SOC = {
+    'discharged-15h': 0.75,
+    'discharged-30h': 0.50,
+    'discharged-45h': 0.25,
+}
+
+SOC_CAL_CONFIG = {
+    'fresh':          {'cal_100': 'fresh', 'cal_0': 'discharged-80h'},
+    'discharged-15h': {'cal_100': 'fresh', 'cal_0': 'discharged-80h'},
+    'discharged-30h': {'cal_100': 'fresh', 'cal_0': 'discharged-80h'},
+    'discharged-45h': {'cal_100': 'fresh', 'cal_0': 'discharged-80h'},
+    'discharged-80h': {'cal_100': 'fresh', 'cal_0': 'discharged-80h'},
+}
+
+N_BINS_PE_MU = 14
+BLOCK_SIZE_PE_MU = 2
+TREND_EXPAND_RATIO = 0.30
+
+SCATTER_PCTL_LOW = 1.0
+SCATTER_PCTL_HIGH = 99.0
+SCATTER_MAX_PTS = 10000
+
+SAVE_TRANSITION_SUMMARY = True
+TRANSITION_SUMMARY_FILENAME = "SOC_mu_vs_effective_density.png"
+ELECTRON_PER_GRAM = 3.011e23
+MU_TO_RHO_DIVISOR = 0.24
+
+
+# ==================== Basic Utilities ====================
+def scale_coord(value, target_size, ref_size=REF_SIZE):
+    if target_size is None:
+        return int(value)
+    return int(round(value * target_size / ref_size))
+
+
+def detect_shape_from_raw(filepath):
+    file_size = os.path.getsize(filepath)
+    if file_size % 8 != 0:
+        raise ValueError("File size is not a multiple of 8")
+    num_pixels = file_size // 8
+    root = int(round(np.sqrt(num_pixels)))
+    if root * root == num_pixels:
+        return (root, root)
+    best = (1, num_pixels)
+    for w in range(2, int(np.sqrt(num_pixels)) + 1):
+        if num_pixels % w == 0:
+            h = num_pixels // w
+            if abs(h - w) < abs(best[1] - best[0]):
+                best = (w, h)
+    return (best[1], best[0])
+
+
+def create_dir(path):
+    Path(path).mkdir(exist_ok=True)
+
+
+def read_double_raw(filepath, shape=None):
+    if not os.path.isfile(filepath):
+        raise FileNotFoundError(f"File does not exist: {filepath}")
+    if shape is None:
+        shape = detect_shape_from_raw(filepath)
+    with open(filepath, 'rb') as f:
+        data = np.fromfile(f, dtype=np.float64)
+    return data.reshape(shape)
+
+
+def read_calibration(filepath):
+    with open(filepath, 'r') as f:
+        return float(f.readline().strip())
+
+
+def write_double_raw(filepath, data):
+    with open(filepath, 'wb') as f:
+        f.write(data.astype(np.float64).tobytes())
+
+
+def read_energy_txt():
+    try:
+        arr = np.loadtxt("energy.txt")
+        if arr.size >= 29:
+            return arr[9:29] * 1000.0
+        return arr[:20] * 1000.0
+    except Exception:
+        return None
+
+
+def read_setting1_params():
+    try:
+        with open("setting1.txt", 'r') as f:
+            lines = [l.strip() for l in f if l.strip() and not l.startswith('#')]
+        en = [float(lines[i]) for i in range(4)]
+        filenames, F_list, G_list = [], [], []
+        for i in range(4, len(lines)):
+            parts = lines[i].split()
+            if len(parts) < 4:
+                continue
+            filenames.append(os.path.basename(parts[0]))
+            F_list.append(float(parts[1]))
+            G_list.append(float(parts[2]))
+        return en, filenames[:20], np.array(F_list[:20]), np.array(G_list[:20])
+    except Exception:
+        return None, None, None, None
+
+
+def load_raw_files_from_list(folder, filenames):
+    z_list = []
+    for fname in filenames:
+        full_path = os.path.join(folder, fname)
+        if not os.path.isfile(full_path):
+            alt_path = os.path.join(folder, os.path.basename(fname))
+            if os.path.isfile(alt_path):
+                full_path = alt_path
+            else:
+                raise FileNotFoundError(f"File not found: {full_path}")
+        z_list.append(read_double_raw(full_path))
+    return z_list
+
+
+def save_intermediate_image(data, title, cmap='viridis', save_name=None, vmin=None, vmax=None):
+    fig, ax = plt.subplots(figsize=(7, 6), constrained_layout=True)
+    if vmin is None:
+        vmin = np.percentile(data, 2)
+    if vmax is None:
+        vmax = np.percentile(data, 98)
+    im = ax.imshow(data, cmap=cmap, vmin=vmin, vmax=vmax, interpolation='bicubic')
+    fig.colorbar(im, ax=fig.axes[0], fraction=0.046, pad=0.03)
+    ax.set_title(title, fontsize=12)
+    ax.axis('off')
+    if save_name:
+        fig.savefig(save_name, bbox_inches='tight', dpi=150)
+    plt.close(fig)
+
+
+# ==================== Interactive UI ====================
+def rotate_image_and_matrix(image, angle_deg):
+    if angle_deg is None or abs(angle_deg) < 1e-6:
+        return image, None
+    h, w = image.shape
+    center = (w / 2.0, h / 2.0)
+    M = cv2.getRotationMatrix2D(center, angle_deg, 1.0)
+    rotated = cv2.warpAffine(
+        image.astype(np.float32), M, (w, h),
+        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+    )
+    return rotated.astype(image.dtype), M
+
+
+def _rotation_angle(roi):
+    return roi.get('angle') if isinstance(roi, dict) else None
+
+
+def _roi_rect_for_display(roi):
+    if isinstance(roi, dict) and roi.get('roi_rect_rot') is not None:
+        return tuple(roi['roi_rect_rot'])
+    return tuple(roi)
+
+
+def roi_to_mask(roi, shape):
+    h, w = shape
+    mask = np.zeros((h, w), dtype=bool)
+    if roi is None:
+        return mask
+    x0, x1, y0, y1 = roi
+    mask[max(0, int(round(y0))):min(h, int(round(y1)) + 1),
+         max(0, int(round(x0))):min(w, int(round(x1)) + 1)] = True
+    return mask
+
+
+def _format_roi_for_report(roi):
+    if isinstance(roi, dict) and 'roi_rect_rot' in roi:
+        x0, x1, y0, y1 = roi['roi_rect_rot']
+        angle = roi.get('angle', 0) or 0
+        shift = roi.get('shift', 0) or 0
+        return f"ROI X={x0}-{x1}, Y={y0}-{y1} (rotation={angle:.2f} deg, shift={shift} px)"
+    x0, x1, y0, y1 = roi
+    return f"ROI X={x0}-{x1}, Y={y0}-{y1}"
+
+
+def gui_mode_selector():
+    fig = plt.figure(figsize=(7.5, 4.8))
+    ax = fig.add_axes([0.05, 0.42, 0.90, 0.53])
+    ax.text(
+        0.5, 0.5,
+        "Please select operation mode\n\n"
+        "1: Generate only\n"
+        "2: Generate + SOC analysis\n"
+        "3: SOC analysis only",
+        ha='center', va='center', fontsize=12
+    )
+    ax.axis('off')
+    state = {'choice': None}
+    b1 = Button(fig.add_axes([0.05, 0.10, 0.28, 0.14]), '1. Generate only', color='lightblue')
+    b2 = Button(fig.add_axes([0.36, 0.10, 0.28, 0.14]), '2. Generate + SOC', color='lightgreen')
+    b3 = Button(fig.add_axes([0.67, 0.10, 0.28, 0.14]), '3. SOC only', color='lightyellow')
+    b1.on_clicked(lambda e: (state.update({'choice': '1'}), plt.close(fig)))
+    b2.on_clicked(lambda e: (state.update({'choice': '2'}), plt.close(fig)))
+    b3.on_clicked(lambda e: (state.update({'choice': '3'}), plt.close(fig)))
+    plt.show(block=True)
+    return state['choice']
+
+
+class Adjuster:
+    def __init__(self, image, title="Image Adjustment"):
+        self.image = image.astype(np.float64)
+        self.result = (0.0, 0)
+        self._closed = False
+        self.fig = plt.figure(figsize=(8, 9.5))
+        self.ax = self.fig.add_axes([0.05, 0.28, 0.90, 0.66])
+        self.im = self.ax.imshow(self.image, cmap='hot', interpolation='bicubic')
+        self.ax.set_title(
+            f"{title}\nAdjust rotation and horizontal shift with sliders -> \"OK\"",
+            fontsize=11
+        )
+        self.ax.axis('off')
+        self.slider_angle = Slider(
+            self.fig.add_axes([0.20, 0.16, 0.60, 0.04]),
+            'Rotation (deg)', -ROTATION_RANGE, ROTATION_RANGE,
+            valinit=0.0, valstep=ROTATION_STEP
+        )
+        self.slider_angle.on_changed(self._update_image)
+        self.slider_shift = Slider(
+            self.fig.add_axes([0.20, 0.09, 0.60, 0.04]),
+            'Horizontal shift (px)', -SHIFT_RANGE, SHIFT_RANGE,
+            valinit=0, valstep=SHIFT_STEP
+        )
+        self.slider_shift.on_changed(self._update_image)
+        self.btn_ok = Button(
+            self.fig.add_axes([0.35, 0.02, 0.30, 0.05]),
+            'OK', color='lightgreen', hovercolor='lime'
+        )
+        self.btn_ok.on_clicked(lambda e: self._confirm())
+        self.fig.canvas.mpl_connect('close_event', self._on_close)
+
+    def _update_image(self, val=None):
+        angle = self.slider_angle.val
+        shift = int(self.slider_shift.val)
+        rotated = rotate_image_and_matrix(self.image, angle)[0]
+        processed = np.roll(rotated, shift, axis=1) if shift != 0 else rotated
+        self.im.set_data(processed)
+        self.fig.canvas.draw_idle()
+
+    def _confirm(self):
+        self.result = (float(self.slider_angle.val), int(self.slider_shift.val))
+        self._closed = True
+        print(f"[OK] Confirmed: rotation {self.result[0]:.2f} deg, shift {self.result[1]} px")
+        plt.close(self.fig)
+
+    def _on_close(self, event):
+        if self._closed:
+            return
+        self._closed = True
+        self.result = (float(self.slider_angle.val), int(self.slider_shift.val))
+        print(f"[OK] Auto-confirmed on close: rotation {self.result[0]:.2f} deg, shift {self.result[1]} px")
+
+    def show(self):
+        plt.show(block=True)
+        return self.result
+
+
+def apply_transformations(image, angle, shift):
+    if angle is not None and abs(angle) > 1e-6:
+        image = rotate_image_and_matrix(image, angle)[0]
+    if shift is not None and shift != 0:
+        image = np.roll(image, shift, axis=1)
+    return image
+
+
+def select_roi_interactive(image, title="Please select ROI"):
+    print(f"\n--- {title} ---")
+    angle, shift = Adjuster(image, title=title).show()
+    rotated_img = apply_transformations(image, angle, shift)
+
+    fig = plt.figure(figsize=(10, 7))
+    ax = fig.add_axes([0.05, 0.06, 0.90, 0.86])
+    ax.imshow(rotated_img, cmap='hot', interpolation='bicubic')
+    ax.set_title(title + "\n(1) Drag with mouse -> (2) Release to confirm", fontsize=10)
+    ax.axis('off')
+
+    state = {'start': None, 'rect_patch': None, 'result': None, 'closed': False}
+
+    def _update_rect(x0, y0, x1, y1, ls='-'):
+        if state['rect_patch'] is not None:
+            state['rect_patch'].remove()
+        state['rect_patch'] = Rectangle(
+            (min(x0, x1), min(y0, y1)), abs(x1 - x0), abs(y1 - y0),
+            edgecolor='lime', facecolor='none', linewidth=2, ls=ls
+        )
+        ax.add_patch(state['rect_patch'])
+        fig.canvas.draw_idle()
+
+    def on_press(event):
+        if event.inaxes == ax and event.xdata is not None and event.button == 1:
+            state['start'] = (event.xdata, event.ydata)
+
+    def on_motion(event):
+        if state['start'] is not None and event.inaxes == ax and event.xdata is not None:
+            x0, y0 = state['start']
+            _update_rect(x0, y0, event.xdata, event.ydata, ls='--')
+
+    def on_release(event):
+        if state['start'] is None:
+            return
+        if event.inaxes != ax or event.xdata is None:
+            state['start'] = None
+            return
+        x0, y0 = state['start']
+        x1, y1 = event.xdata, event.ydata
+        _update_rect(x0, y0, x1, y1, ls='-')
+        x_min, x_max = sorted([x0, x1])
+        y_min, y_max = sorted([y0, y1])
+        if (x_max - x_min) < 3 or (y_max - y_min) < 3:
+            state['start'] = None
+            return
+        state['result'] = (
+            int(round(x_min)), int(round(x_max)),
+            int(round(y_min)), int(round(y_max))
+        )
+        state['closed'] = True
+        print(f"[OK] ROI confirmed: X {state['result'][0]}-{state['result'][1]}, "
+              f"Y {state['result'][2]}-{state['result'][3]}")
+        plt.close(fig)
+
+    fig.canvas.mpl_connect('button_press_event', on_press)
+    fig.canvas.mpl_connect('motion_notify_event', on_motion)
+    fig.canvas.mpl_connect('button_release_event', on_release)
+    plt.show(block=True)
+
+    if state['result'] is None:
+        return None
+    return {'angle': angle, 'shift': shift, 'roi_rect_rot': state['result']}
+
+
+# ==================== Generation ====================
+def generate_raw_and_txt(state, data_folder, base_energy, en, filenames, F_arr, G_arr, ox, oy, r):
+    out_dir = STATE_OUT_DIRS[state]
+    create_dir(out_dir)
+    print(f"\n--- Generating {state} ---")
+    try:
+        z_list = load_raw_files_from_list(data_folder, filenames)
+    except Exception as e:
+        print(f"Failed to read raw files: {e}")
+        return None, None, None, None
+
+    h, w = z_list[0].shape
+    valid_indices = [i for i in HIGH_ENERGY_INDICES if i < len(z_list)]
+    high_energy_avg = np.mean([z_list[i] for i in valid_indices], axis=0)
+    if APPLY_SMOOTHING:
+        try:
+            from scipy.ndimage import gaussian_filter
+            high_energy_avg = gaussian_filter(high_energy_avg, sigma=SMOOTHING_SIGMA)
+        except ImportError:
+            pass
+
+    save_intermediate_image(
+        high_energy_avg,
+        f"High-energy bin group μ - {state} "
+        f"({HIGH_ENERGY_BIN_LABEL}: {HIGH_ENERGY_KEV_RANGE[0]:.2f}–{HIGH_ENERGY_KEV_RANGE[1]:.2f} keV)",
+        cmap='hot',
+        save_name=os.path.join(out_dir, f"HighEnergyMu_{state}.png")
+    )
+
+    low_indices = [i for i in LOW_ENERGY_INDICES if i < len(z_list)]
+    low_energy_avg = None
+    if low_indices:
+        low_energy_avg = np.mean([z_list[i] for i in low_indices], axis=0)
+        if APPLY_SMOOTHING:
+            try:
+                from scipy.ndimage import gaussian_filter
+                low_energy_avg = gaussian_filter(low_energy_avg, sigma=SMOOTHING_SIGMA)
+            except ImportError:
+                pass
+        np.save(os.path.join(out_dir, f"low_energy_mu_{state}.npy"), low_energy_avg)
+        save_intermediate_image(
+            low_energy_avg,
+            f"Low-energy bin group μ - {state} "
+            f"({LOW_ENERGY_BIN_LABEL}: {LOW_ENERGY_KEV_RANGE[0]:.2f}–{LOW_ENERGY_KEV_RANGE[1]:.2f} keV)",
+            cmap='hot',
+            save_name=os.path.join(out_dir, f"LowEnergyMu_{state}.png")
+        )
+        print(f"Low-energy bin group μ completed ({len(low_indices)} images averaged, {LOW_ENERGY_BIN_LABEL})")
+
+    roi = select_roi_interactive(high_energy_avg, title=f"{state} - Calibration")
+
+    angle = roi['angle'] if roi else 0
+    shift = roi['shift'] if roi else 0
+    img_for_cal = apply_transformations(high_energy_avg, angle, shift)
+    roi_disp = roi['roi_rect_rot'] if roi else (
+        scale_coord(42, w), scale_coord(62, w),
+        scale_coord(30, h), scale_coord(95, h)
+    )
+
+    mask_cal = roi_to_mask(roi_disp, img_for_cal.shape)
+    vals = img_for_cal[mask_cal]
+    cathode_avg = float(np.mean(vals)) if vals.size > 0 else 0.0
+
+    with open(os.path.join(out_dir, f"calibration_{state}.txt"), 'w') as f:
+        f.write(f"{cathode_avg:.6f}\n")
+    write_double_raw(os.path.join(out_dir, f"HighEnergyMu_{state}.raw"), high_energy_avg)
+    np.save(os.path.join(out_dir, f"mu_{state}.npy"), high_energy_avg)
+    np.save(os.path.join(out_dir, f"Pe_{state}.npy"), np.zeros_like(high_energy_avg))
+    print(f"{state} completed\n")
+    return high_energy_avg, cathode_avg, out_dir, low_energy_avg
+
+
+# ==================== Calculation and Plotting ====================
+def compute_soc(mu_image, cal_100, cal_0):
+    return np.clip((mu_image - cal_0) / (cal_100 - cal_0) * 100.0, 0.0, 100.0)
+
+
+def apply_mask(image, roi):
+    masked = image.copy()
+    masked[~roi_to_mask(roi, image.shape)] = np.nan
+    return masked
+
+
+def compute_stats(data):
+    valid = data[~np.isnan(data)]
+    if valid.size == 0:
+        return None
+    return {
+        'mean': np.mean(valid), 'std': np.std(valid),
+        'min': np.min(valid), 'max': np.max(valid),
+        'median': np.median(valid),
+        'q25': np.percentile(valid, 25), 'q75': np.percentile(valid, 75),
+        'count': valid.size
+    }
+
+
+def create_soc_figure(state, mu_rot, sm, roi_disp, stt, disp_mu, outpath):
+    fig, (ax1, ax2) = plt.subplots(
+        1, 2, figsize=(15, 6.5),
+        gridspec_kw={'width_ratios': [1, 1]},
+        constrained_layout=True
+    )
+
+    H, W = mu_rot.shape
+
+    im1 = ax1.imshow(mu_rot, cmap='hot', interpolation='bicubic')
+    ax1.set_xlim(-0.5, W - 0.5)
+    ax1.set_ylim(H - 0.5, -0.5)
+    ax1.set_aspect('equal')
+    ax1.set_title(
+        f"{state} — High-energy bin group μ (Calibrated, {HIGH_ENERGY_BIN_LABEL})",
+        fontsize=12
+    )
+    ax1.axis('off')
+    fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.03, label="cm$^{-1}$")
+
+    if roi_disp:
+        x_min, x_max, y_min, y_max = roi_disp
+        ax1.add_patch(Rectangle(
+            (x_min, y_min), x_max - x_min, y_max - y_min,
+            edgecolor='lime', facecolor='none', linewidth=2, linestyle='--'
+        ))
+        ax1.text(
+            x_min, max(0, y_min - 4), "ROI", color='lime', fontsize=9,
+            bbox=dict(facecolor='black', alpha=0.6, pad=1)
+        )
+
+    cmap_jet = plt.get_cmap('jet').copy()
+    cmap_jet.set_bad(color='white', alpha=1.0)
+
+    im2 = ax2.imshow(sm, cmap=cmap_jet, vmin=0, vmax=100, interpolation='bicubic')
+    ax2.set_xlim(-0.5, W - 0.5)
+    ax2.set_ylim(H - 0.5, -0.5)
+    ax2.set_aspect('equal')
+    ax2.set_title(f"{state} — SOC (%)", fontsize=13)
+    ax2.axis('off')
+    fig.colorbar(im2, ax=ax2, fraction=0.046, pad=0.03, ticks=[0, 50, 100], label="%")
+
+    if stt:
+        ax2.text(
+            0.02, 0.98,
+            f"Mean SOC: {stt['mean']:.1f}%\n"
+            f"Std Dev: {stt['std']:.1f}%\n"
+            f"Range: [{stt['min']:.1f}, {stt['max']:.1f}]",
+            transform=ax2.transAxes, color='white', fontsize=12,
+            ha='left', va='top',
+            bbox=dict(facecolor='black', alpha=0.65, pad=3)
+        )
+
+    fig.suptitle(
+        f"{state} - SOC Analysis (Photon-Counting CT, High-energy bin group {HIGH_ENERGY_BIN_LABEL})    "
+        f"ROI Mean $\\mu$ = {disp_mu:.3f} cm$^{{-1}}$",
+        fontsize=12
+    )
+    fig.savefig(outpath, dpi=300, bbox_inches='tight')
+    return fig
+
+
+def plot_histogram(soc_masked, title, outpath, stats=None):
+    valid = soc_masked[~np.isnan(soc_masked)]
+    if valid.size == 0:
+        return None
+    fig, ax = plt.subplots(figsize=(8, 5), constrained_layout=True)
+    ax.hist(valid, bins=50, color='skyblue', edgecolor='black', alpha=0.7)
+    ax.set_xlabel("Local SOC (%)")
+    ax.set_ylabel("Count")
+    ax.set_title(title, fontsize=12)
+    ax.grid(True, linestyle='--', alpha=0.5)
+    if stats:
+        ax.axvline(
+            stats['mean'], color='red', linestyle='dashed', linewidth=1.5,
+            label=f"Mean = {stats['mean']:.1f}%"
+        )
+        ax.axvline(
+            stats['mean'] - stats['std'], color='orange', linestyle='dotted',
+            linewidth=1, label=f"±std = {stats['std']:.1f}%"
+        )
+        ax.axvline(stats['mean'] + stats['std'], color='orange', linestyle='dotted', linewidth=1)
+        ax.legend()
+    fig.savefig(outpath, dpi=300, bbox_inches='tight')
+    return fig
+
+
+def save_single_state_stats(state_name, stats, cal_100, cal_0, cal_type, roi, outpath, avg_mu=None):
+    with open(outpath, 'w', encoding='utf-8') as f:
+        f.write(f"=== Local SOC Statistics ({state_name}) ===\n")
+        f.write(
+            f"Using Photon-Counting CT High-energy bin group {HIGH_ENERGY_BIN_LABEL} "
+            f"({HIGH_ENERGY_KEV_RANGE[0]:.2f}–{HIGH_ENERGY_KEV_RANGE[1]:.2f} keV)\n"
+        )
+        f.write(f"μ_H(100%) = {cal_100:.6f} cm^-1, μ_H(0%) = {cal_0:.6f} cm^-1\n")
+        if avg_mu is not None:
+            f.write(f"ROI Mean μ = {avg_mu:.6f} cm^-1\n")
+        f.write(f"Endpoint source: {cal_type}\n")
+        if roi:
+            f.write(f"ROI: {_format_roi_for_report(roi)}\n")
+        if stats:
+            f.write(f"  Pixel count: {stats['count']}\n")
+            f.write(f"  Mean: {stats['mean']:.2f} %\n")
+            f.write(f"  Std Dev: {stats['std']:.2f} %\n")
+            f.write(f"  Median: {stats['median']:.2f} %\n")
+            f.write(f"  25th percentile: {stats['q25']:.2f} %\n")
+            f.write(f"  75th percentile: {stats['q75']:.2f} %\n")
+            f.write(f"  Min: {stats['min']:.2f} %\n")
+            f.write(f"  Max: {stats['max']:.2f} %\n")
+        else:
+            f.write("  No valid data\n")
+
+
+def save_dual_energy_scatter_by_soc(state, low_img, high_img, soc_img, roi, outpath):
+    if low_img is None or high_img is None or soc_img is None:
+        print(f"Warning: {state}: No data for energy-bin scatter plot. Skipping.")
+        return None
+    if low_img.shape != soc_img.shape or high_img.shape != soc_img.shape:
+        print(f"Warning: {state}: Shape mismatch for energy-bin scatter plot. Skipping.")
+        return None
+
+    mask = roi_to_mask(roi, soc_img.shape)
+    ys, xs = np.where(mask)
+    if len(ys) == 0:
+        print(f"Warning: {state}: No pixels in ROI. Skipping energy-bin scatter plot.")
+        return None
+
+    if len(ys) > SCATTER_MAX_PTS:
+        idx = np.random.choice(len(ys), SCATTER_MAX_PTS, replace=False)
+        ys = ys[idx]
+        xs = xs[idx]
+
+    low_vals = low_img[ys, xs]
+    high_vals = high_img[ys, xs]
+    soc_vals = soc_img[ys, xs]
+    valid = np.isfinite(low_vals) & np.isfinite(high_vals) & np.isfinite(soc_vals)
+    low_vals = low_vals[valid]
+    high_vals = high_vals[valid]
+    soc_vals = soc_vals[valid]
+    if len(low_vals) == 0:
+        print(f"Warning: {state}: No valid points. Skipping energy-bin scatter plot.")
+        return None
+
+    x_lo = np.percentile(low_vals, SCATTER_PCTL_LOW)
+    x_hi = np.percentile(low_vals, SCATTER_PCTL_HIGH)
+    y_lo = np.percentile(high_vals, SCATTER_PCTL_LOW)
+    y_hi = np.percentile(high_vals, SCATTER_PCTL_HIGH)
+    low_255 = np.clip(
+        (low_vals - x_lo) / (x_hi - x_lo) * 255.0 if x_hi > x_lo else np.zeros_like(low_vals),
+        0, 255
+    )
+    high_255 = np.clip(
+        (high_vals - y_lo) / (y_hi - y_lo) * 255.0 if y_hi > y_lo else np.zeros_like(high_vals),
+        0, 255
+    )
+
+    fig, ax = plt.subplots(figsize=(9, 7.5))
+    ax.plot([0, 255], [0, 255], 'k--', alpha=0.4, linewidth=1.5, label='y = x')
+
+    intervals = [
+        (0, 20, 'red', '0-20%'),
+        (20, 40, 'orange', '20-40%'),
+        (40, 60, 'yellow', '40-60%'),
+        (60, 80, 'green', '60-80%'),
+        (80, 100.1, 'blue', '80-100%')
+    ]
+    for low_b, high_b, color, label in intervals:
+        mask_int = (soc_vals >= low_b) & (soc_vals < high_b)
+        if np.any(mask_int):
+            ax.scatter(
+                low_255[mask_int], high_255[mask_int],
+                c=color, alpha=0.65, s=22, label=label, edgecolors='none'
+            )
+
+    r = None
+    if len(low_vals) > 2 and np.std(low_vals) > 1e-12:
+        z = np.polyfit(low_vals, high_vals, 1)
+        p = np.poly1d(z)
+        xs_line = np.linspace(x_lo, x_hi, 100)
+        ys_line = p(xs_line)
+        xs_255 = (xs_line - x_lo) / (x_hi - x_lo) * 255.0 if x_hi > x_lo else xs_line
+        ys_255 = (ys_line - y_lo) / (y_hi - y_lo) * 255.0 if y_hi > y_lo else ys_line
+        ax.plot(
+            xs_255, ys_255, 'k-', alpha=0.7, linewidth=2.5,
+            label=f'Approx. line: y = {z[0]:.3f}x + {z[1]:.1f}'
+        )
+        r = np.corrcoef(low_vals, high_vals)[0, 1]
+
+    ax.set_xlim(0, 255)
+    ax.set_ylim(0, 255)
+    ax.set_xlabel(
+        f'Low-energy bin group {LOW_ENERGY_BIN_LABEL} '
+        f'({LOW_ENERGY_KEV_RANGE[0]:.2f}–{LOW_ENERGY_KEV_RANGE[1]:.2f} keV) Mean μ (0–255 normalized)',
+        fontsize=11
+    )
+    ax.set_ylabel(
+        f'High-energy bin group {HIGH_ENERGY_BIN_LABEL} '
+        f'({HIGH_ENERGY_KEV_RANGE[0]:.2f}–{HIGH_ENERGY_KEV_RANGE[1]:.2f} keV) Mean μ (0–255 normalized)',
+        fontsize=11
+    )
+    ax.set_title(
+        f'{state} — PCCT Energy-Bin Scatter by SOC Interval (Full ROI)\n'
+        f'(X: Low-energy bin {LOW_ENERGY_BIN_LABEL} / Y: High-energy bin {HIGH_ENERGY_BIN_LABEL} / Color: SOC interval)',
+        fontsize=12, fontweight='bold'
+    )
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc='lower right', fontsize=9, title="SOC Interval", title_fontsize=10)
+
+    text = (
+        f"Pixels: {len(low_vals):,}\n"
+        f"Mean SOC: {np.mean(soc_vals):.1f}%\n"
+        f"Std Dev: {np.std(soc_vals):.1f}%\n"
+        f"Range: {np.min(soc_vals):.1f}–{np.max(soc_vals):.1f}%"
+    )
+    if r is not None:
+        text += f"\nCorrelation coeff.: {r:.3f}"
+    ax.text(
+        0.02, 0.98, text, transform=ax.transAxes, fontsize=9,
+        va='top', ha='left',
+        bbox=dict(boxstyle='round', facecolor='white', alpha=0.9)
+    )
+
+    plt.tight_layout()
+    fig.savefig(outpath, dpi=300, bbox_inches='tight')
+    print(f"[OK] Energy-bin scatter plot saved: {outpath}")
+    return fig
+
+
+def _compute_avg_mu_and_density(mu_img, Pe_img, roi):
+    if mu_img is None or roi is None:
+        return None
+    mask = roi_to_mask(roi, mu_img.shape)
+    if not mask.any():
+        return None
+    mu_vals = mu_img[mask]
+    mu_vals = mu_vals[np.isfinite(mu_vals)]
+    if mu_vals.size == 0:
+        return None
+
+    avg_mu = float(np.mean(mu_vals))
+    avg_rho = None
+    used_pe = False
+
+    if Pe_img is not None:
+        pe_vals = Pe_img[mask]
+        pe_vals = pe_vals[np.isfinite(pe_vals)]
+        if pe_vals.size > 0:
+            avg_pe = float(np.mean(pe_vals))
+            if 1e20 < abs(avg_pe) < 1e26:
+                avg_rho = avg_pe / ELECTRON_PER_GRAM
+                used_pe = True
+
+    if avg_rho is None:
+        avg_rho = avg_mu / MU_TO_RHO_DIVISOR
+
+    return avg_mu, avg_rho, used_pe
+
+
+def create_soc_transition_summary_figure(state_metrics, outpath):
+    if not state_metrics or len(state_metrics) < 2:
+        print("Warning: SOC transition summary: fewer than 2 valid states, skipping.")
+        return None
+
+    order = ['discharged-80h', 'discharged-45h', 'discharged-30h',
+             'discharged-15h', 'fresh']
+    ordered_states = [s for s in order if s in state_metrics]
+    if len(ordered_states) < 2:
+        ordered_states = sorted(
+            state_metrics.keys(),
+            key=lambda s: state_metrics[s]['soc_nominal']
+        )
+
+    xs = [state_metrics[s]['mu'] for s in ordered_states]
+    ys = [state_metrics[s]['rho'] for s in ordered_states]
+
+    with plt.rc_context({
+        'font.family': 'serif',
+        'font.serif': ['Times New Roman', 'DejaVu Serif'],
+        'mathtext.fontset': 'stix',
+    }):
+        fig, ax = plt.subplots(figsize=(6.6, 4.8))
+
+        ax.plot(xs, ys, '-', color='blue', linewidth=1.2, zorder=2, alpha=0.9)
+
+        if len(xs) >= 2:
+            ax.add_patch(FancyArrowPatch(
+                (xs[0], ys[0]), (xs[1], ys[1]),
+                arrowstyle='-|>', mutation_scale=13,
+                color='blue', linewidth=1.1, zorder=3,
+                shrinkA=6, shrinkB=6
+            ))
+            ax.add_patch(FancyArrowPatch(
+                (xs[-1], ys[-1]), (xs[-2], ys[-2]),
+                arrowstyle='-|>', mutation_scale=13,
+                color='blue', linewidth=1.1, zorder=3,
+                shrinkA=6, shrinkB=6
+            ))
+
+        ax.scatter(
+            xs, ys, s=75, facecolors='white', edgecolors='black',
+            linewidths=1.2, zorder=5
+        )
+
+        x_min, x_max = min(xs), max(xs)
+        y_min, y_max = min(ys), max(ys)
+        x_span = x_max - x_min if x_max > x_min else max(abs(x_max) * 0.1, 1e-3)
+        y_span = y_max - y_min if y_max > y_min else max(abs(y_max) * 0.1, 1e-3)
+        ax.set_xlim(x_min - 0.18 * x_span, x_max + 0.18 * x_span)
+        ax.set_ylim(y_min - 0.22 * y_span, y_max + 0.22 * y_span)
+
+        left_pt = (xs[0], ys[0])
+        right_pt = (xs[-1], ys[-1])
+
+        ax.annotate(
+            "Discharged state\n(SOC = 0 %)",
+            xy=left_pt, xytext=(-28, 38),
+            textcoords='offset points',
+            fontsize=11, ha='center', va='bottom',
+            arrowprops=dict(
+                arrowstyle='->', color='black', lw=1.0,
+                shrinkA=0, shrinkB=5
+            )
+        )
+
+        ax.annotate(
+            "Fresh state\n(SOC = 100 %)",
+            xy=right_pt, xytext=(-18, 36),
+            textcoords='offset points',
+            fontsize=11, ha='center', va='bottom',
+            arrowprops=dict(
+                arrowstyle='->', color='black', lw=1.0,
+                shrinkA=0, shrinkB=5
+            )
+        )
+
+        label_map = {
+            'discharged-15h': '15h',
+            'discharged-30h': '30h',
+            'discharged-45h': '45h',
+        }
+        for i, st in enumerate(ordered_states):
+            if st in ('fresh', 'discharged-80h'):
+                continue
+            soc_val = state_metrics[st].get('soc_measured')
+            if soc_val is None:
+                soc_val = state_metrics[st].get('soc_nominal', 0.0)
+            tag = label_map.get(st, st.replace('discharged-', ''))
+            dy = 12 if i % 2 == 0 else -18
+            ax.annotate(
+                f"{tag} ({soc_val:.0f}%)",
+                xy=(xs[i], ys[i]),
+                xytext=(0, dy),
+                textcoords='offset points',
+                fontsize=8.5,
+                ha='center', va='bottom' if dy > 0 else 'top',
+                color='dimgray'
+            )
+
+        mid_x = 0.5 * (x_min + x_max)
+        mid_y = 0.5 * (y_min + y_max)
+        ax.text(
+            mid_x, mid_y - 0.05 * y_span,
+            r'0 % < SOC < 100 %',
+            color='blue', fontsize=11,
+            ha='center', va='top'
+        )
+
+        ax.set_xlabel(r'Average $\mu$ (cm$^{-1}$)', fontsize=12)
+        ax.set_ylabel(r'Average effective density (g/cm$^{3}$)', fontsize=12)
+
+        ax.tick_params(
+            direction='in', top=True, right=True,
+            length=5, width=1.0, labelsize=10.5
+        )
+        for spine in ax.spines.values():
+            spine.set_linewidth(1.1)
+
+        plt.tight_layout()
+        fig.savefig(outpath, dpi=300, bbox_inches='tight')
+        print(f"[OK] SOC transition summary saved: {outpath}")
+        return fig
+
+
+def _block_mean_np(img, bs):
+    if bs <= 1:
+        return img
+    H, W = img.shape
+    h, w = (H // bs) * bs, (W // bs) * bs
+    return img[:h, :w].reshape(h // bs, bs, w // bs, bs).mean(axis=(1, 3))
+
+
+def roi_bbox(roi):
+    if isinstance(roi, dict) and roi.get('type') == 'quad':
+        pts = np.asarray(roi['points'], dtype=float)
+        return (
+            int(round(pts[:, 0].min())), int(round(pts[:, 0].max())),
+            int(round(pts[:, 1].min())), int(round(pts[:, 1].max()))
+        )
+    return tuple(int(round(v)) for v in roi)
+
+
+def _extract_pe_mu_points(Pe, mu, roi, block=BLOCK_SIZE_PE_MU, expand=0.0):
+    H, W = Pe.shape
+    mask = roi_to_mask(roi, (H, W))
+    if expand > 0:
+        x0, x1, y0, y1 = roi_bbox(roi)
+        dx = int((x1 - x0) * expand)
+        dy = int((y1 - y0) * expand)
+        m2 = np.zeros_like(mask)
+        m2[max(0, y0 - dy):min(H, y1 + dy + 1),
+           max(0, x0 - dx):min(W, x1 + dx + 1)] = True
+        mask = m2
+    Pe_c = np.where(mask, Pe, 0.0)
+    mu_c = np.where(mask, mu, 0.0)
+    Pe_b = _block_mean_np(Pe_c, block)
+    mu_b = _block_mean_np(mu_c, block)
+    mask_b = _block_mean_np(mask.astype(float), block) >= 0.5
+    valid = mask_b & (Pe_b > 1e22) & (Pe_b < 1e25) & np.isfinite(Pe_b) & np.isfinite(mu_b)
+    return Pe_b[valid], mu_b[valid]
+
+
+def create_pe_mu_pair_figure(
+    state_a, state_b, mu_a, mu_b, Pe_a, Pe_b,
+    roi_a, roi_b, cal_a, cal_b, stats_a, stats_b, outpath
+):
+    if Pe_a is None or Pe_b is None:
+        return None
+    Pe_a_pts, mu_a_pts = _extract_pe_mu_points(Pe_a, mu_a, roi_a)
+    Pe_b_pts, mu_b_pts = _extract_pe_mu_points(Pe_b, mu_b, roi_b)
+    if Pe_a_pts.size == 0 and Pe_b_pts.size == 0:
+        return None
+
+    Pe_a_t, mu_a_t = _extract_pe_mu_points(Pe_a, mu_a, roi_a, expand=TREND_EXPAND_RATIO)
+    Pe_b_t, mu_b_t = _extract_pe_mu_points(Pe_b, mu_b, roi_b, expand=TREND_EXPAND_RATIO)
+    all_Pe_t = np.concatenate([Pe_a_t, Pe_b_t])
+    all_mu_t = np.concatenate([mu_a_t, mu_b_t])
+
+    span = abs(cal_a - cal_b)
+    pad = max(span * 0.12, 0.003)
+    x_lo = min(cal_a, cal_b) - pad
+    x_hi = max(cal_a, cal_b) + pad
+
+    bins = np.linspace(x_lo, x_hi, N_BINS_PE_MU + 1)
+    centers, means, stds = [], [], []
+    for i in range(N_BINS_PE_MU):
+        m = (all_mu_t >= bins[i]) & (all_mu_t < bins[i + 1])
+        if m.sum() >= 2:
+            centers.append(0.5 * (bins[i] + bins[i + 1]))
+            means.append(all_Pe_t[m].mean())
+            stds.append(all_Pe_t[m].std())
+    if not centers:
+        return None
+    centers = np.array(centers)
+    means = np.array(means)
+    stds = np.array(stds)
+
+    def get_pe(mu_target):
+        if centers.min() <= mu_target <= centers.max():
+            return float(np.interp(mu_target, centers, means))
+        i0, i1 = (-2, -1) if mu_target > centers.max() else (0, 1)
+        if centers[i1] != centers[i0]:
+            return float(
+                means[i1] + (means[i1] - means[i0]) /
+                (centers[i1] - centers[i0]) * (mu_target - centers[i1])
+            )
+        return float(means[-1] if mu_target > centers.max() else means[0])
+
+    pe_a = get_pe(cal_a)
+    pe_b = get_pe(cal_b)
+    c_line = centers.copy()
+    m_line = means.copy()
+    s_line = stds.copy()
+    if cal_b < c_line.min():
+        c_line = np.concatenate([[cal_b], c_line])
+        m_line = np.concatenate([[pe_b], m_line])
+        s_line = np.concatenate([[s_line[0]], s_line])
+    if cal_a > c_line.max():
+        c_line = np.concatenate([c_line, [cal_a]])
+        m_line = np.concatenate([m_line, [pe_a]])
+        s_line = np.concatenate([s_line, [s_line[-1]]])
+
+    idx = np.argsort(c_line)
+    c_line = c_line[idx]
+    m_line = m_line[idx]
+    s_line = s_line[idx]
+    ymin, ymax = m_line.min(), m_line.max()
+    y_pad = max((ymax - ymin) * 0.15, ymax * 0.02)
+
+    fig, ax = plt.subplots(figsize=(11, 8))
+    ax.scatter(
+        mu_a_pts, Pe_a_pts, c='royalblue', marker='o', s=14, alpha=0.30,
+        edgecolors='none', label=f'{state_a} (n={Pe_a_pts.size})', zorder=2
+    )
+    ax.scatter(
+        mu_b_pts, Pe_b_pts, c='crimson', marker='s', s=14, alpha=0.30,
+        edgecolors='none', label=f'{state_b} (n={Pe_b_pts.size})', zorder=2
+    )
+    ax.fill_between(
+        c_line, m_line - s_line, m_line + s_line,
+        color='darkgreen', alpha=0.15, zorder=3, label='±1σ'
+    )
+    ax.plot(
+        c_line, m_line, '-', color='darkgreen', linewidth=2.8,
+        alpha=0.95, zorder=5, label='Combined trend'
+    )
+    ax.scatter(
+        centers, means, c='darkgreen', s=45, zorder=6,
+        edgecolors='white', linewidth=1.2
+    )
+
+    ax.scatter(
+        [cal_a], [pe_a], marker='*', s=750, c='royalblue',
+        edgecolor='black', linewidth=2, zorder=10
+    )
+    ax.annotate(
+        f"μ = {cal_a:.3f}\nSOC = {stats_a['mean']:.1f}%",
+        xy=(cal_a, pe_a), xytext=(55, -70), textcoords='offset points',
+        fontsize=9.5, fontweight='bold', color='royalblue', ha='left',
+        bbox=dict(
+            facecolor='white', alpha=0.92, edgecolor='royalblue',
+            linewidth=1.8, boxstyle='round,pad=0.5'
+        ),
+        arrowprops=dict(arrowstyle='->', color='royalblue', lw=1.6, alpha=0.85),
+        zorder=11
+    )
+
+    ax.scatter(
+        [cal_b], [pe_b], marker='*', s=750, c='crimson',
+        edgecolor='black', linewidth=2, zorder=10
+    )
+    ax.annotate(
+        f"μ = {cal_b:.3f}\nSOC = {stats_b['mean']:.1f}%",
+        xy=(cal_b, pe_b), xytext=(-55, -70), textcoords='offset points',
+        fontsize=9.5, fontweight='bold', color='crimson', ha='right',
+        bbox=dict(
+            facecolor='white', alpha=0.92, edgecolor='crimson',
+            linewidth=1.8, boxstyle='round,pad=0.5'
+        ),
+        arrowprops=dict(arrowstyle='->', color='crimson', lw=1.6, alpha=0.85),
+        zorder=11
+    )
+
+    y_arrow = ymax + y_pad * 2.3
+    ax.add_patch(FancyArrowPatch(
+        (cal_b, y_arrow), (cal_a, y_arrow),
+        arrowstyle='-|>', mutation_scale=38, lw=3.2,
+        color='black', alpha=0.8, zorder=8
+    ))
+    ax.text(
+        cal_b, y_arrow + y_pad * 0.4,
+        f'μ = {cal_b:.3f}\nSOC = {stats_b["mean"]:.1f}%',
+        ha='center', va='bottom', fontsize=9.5, color='crimson', fontweight='bold',
+        bbox=dict(
+            facecolor='white', alpha=0.92, edgecolor='crimson',
+            linewidth=1.5, boxstyle='round,pad=0.35'
+        ),
+        zorder=9
+    )
+    ax.text(
+        cal_a, y_arrow + y_pad * 0.4,
+        f'μ = {cal_a:.3f}\nSOC = {stats_a["mean"]:.1f}%',
+        ha='center', va='bottom', fontsize=9.5, color='royalblue', fontweight='bold',
+        bbox=dict(
+            facecolor='white', alpha=0.92, edgecolor='royalblue',
+            linewidth=1.5, boxstyle='round,pad=0.35'
+        ),
+        zorder=9
+    )
+
+    ax.set_xlim(x_lo, x_hi)
+    ax.set_ylim(ymin - y_pad * 3, y_arrow + y_pad * 4.5)
+    ax.set_xlabel(r'High-energy bin group Mean $\mu$ (cm$^{-1}$)', fontsize=12)
+    ax.set_ylabel(r'Effective density $P_e$ (cm$^{-3}$)', fontsize=12)
+    ax.set_title(
+        f'$P_e$ vs High-energy bin group Mean $\\mu$ — {state_a} vs {state_b}\n',
+        fontsize=12
+    )
+    ax.ticklabel_format(axis='y', style='sci', scilimits=(0, 0))
+    ax.grid(True, alpha=0.3, linestyle='--')
+    ax.legend(fontsize=9, loc='lower right', framealpha=0.9)
+    fig.tight_layout()
+    fig.savefig(outpath, dpi=200, bbox_inches='tight')
+    return fig
+
+
+# ==================== Main Flow ====================
+def perform_soc_analysis_all_states(mu_dict, Pe_dict, roi_dict, cal_box, low_dict=None):
+    if low_dict is None:
+        low_dict = {st: None for st in STATES}
+
+    print("\n=== Data Preprocessing and Physical Anchoring ===")
+
+    mu_rot, Pe_rot, low_rot, roi_disp = {}, {}, {}, {}
+    for st in STATES:
+        if mu_dict.get(st) is None:
+            continue
+        a = _rotation_angle(roi_dict.get(st))
+        sh = roi_dict.get(st).get('shift', 0) if isinstance(roi_dict.get(st), dict) else 0
+
+        mu_rot[st] = apply_transformations(mu_dict[st], a, sh)
+        Pe_rot[st] = apply_transformations(Pe_dict[st], a, sh) if Pe_dict.get(st) is not None else None
+        low_rot[st] = apply_transformations(low_dict[st], a, sh) if low_dict.get(st) is not None else None
+        roi_disp[st] = _roi_rect_for_display(roi_dict.get(st)) if roi_dict.get(st) is not None else None
+
+        if SUBTRACT_BACKGROUND:
+            if mu_rot[st] is not None:
+                h, w = mu_rot[st].shape
+                margin = int(min(h, w) * 0.15)
+                bg = np.percentile(
+                    np.concatenate([
+                        mu_rot[st][:margin, :].ravel(),
+                        mu_rot[st][-margin:, :].ravel(),
+                        mu_rot[st][:, :margin].ravel(),
+                        mu_rot[st][:, -margin:].ravel()
+                    ]), 20
+                )
+                mu_rot[st] -= bg
+                if cal_box.get(st) is not None:
+                    cal_box[st] -= bg
+            if low_rot[st] is not None:
+                h, w = low_rot[st].shape
+                margin = int(min(h, w) * 0.15)
+                bg_low = np.percentile(
+                    np.concatenate([
+                        low_rot[st][:margin, :].ravel(),
+                        low_rot[st][-margin:, :].ravel(),
+                        low_rot[st][:, :margin].ravel(),
+                        low_rot[st][:, -margin:].ravel()
+                    ]), 20
+                )
+                low_rot[st] -= bg_low
+
+    if USE_PHYSICAL_ANCHOR:
+        fresh_ok = (mu_rot.get('fresh') is not None and roi_disp.get('fresh') is not None)
+        h80_ok = (mu_rot.get('discharged-80h') is not None and roi_disp.get('discharged-80h') is not None)
+        if fresh_ok and h80_ok:
+            mask_100 = roi_to_mask(roi_disp['fresh'], mu_rot['fresh'].shape)
+            mask_0 = roi_to_mask(roi_disp['discharged-80h'], mu_rot['discharged-80h'].shape)
+            if mask_100.any() and mask_0.any():
+                mu_100 = np.mean(mu_rot['fresh'][mask_100])
+                mu_0 = np.mean(mu_rot['discharged-80h'][mask_0])
+                print(f"  Reference values: fresh (100%) = {mu_100:.4f}, 80h (0%) = {mu_0:.4f}")
+
+                for anchor_state, target_soc in PHYSICAL_ANCHOR_SOC.items():
+                    if mu_rot.get(anchor_state) is None or roi_disp.get(anchor_state) is None:
+                        print(f"  [Physical anchor] {anchor_state}: data not provided, skipping")
+                        continue
+                    mask_a = roi_to_mask(roi_disp[anchor_state], mu_rot[anchor_state].shape)
+                    if not mask_a.any():
+                        print(f"  [Physical anchor] {anchor_state}: no valid mask, skipping")
+                        continue
+                    mu_a = np.mean(mu_rot[anchor_state][mask_a])
+                    target_mu = mu_100 * target_soc + mu_0 * (1 - target_soc)
+                    factor = target_mu / mu_a if mu_a > 1e-6 else 1.0
+                    print(
+                        f"  [Physical anchor] {anchor_state}: target SOC={target_soc*100:.0f}%, "
+                        f"current mean={mu_a:.4f}, target mean={target_mu:.4f}, gain factor={factor:.4f}"
+                    )
+                    mu_rot[anchor_state] *= factor
+                    if cal_box.get(anchor_state) is not None:
+                        cal_box[anchor_state] *= factor
+            else:
+                print("  Warning: Reference mask is empty, skipping physical anchoring.")
+        else:
+            print("  Warning: fresh/80h mu is incomplete, skipping physical anchoring.")
+
+    def resolve_endpoint(spec, st):
+        if isinstance(spec, (int, float)):
+            return float(spec), "Custom"
+        return cal_box[spec], f"{spec} selected value"
+
+    print("\n=== SOC Endpoint Resolution ===")
+    endpoints = {}
+    for st in STATES:
+        cfg = SOC_CAL_CONFIG.get(st, {})
+        c100, src100 = resolve_endpoint(cfg.get('cal_100'), st)
+        c0, src0 = resolve_endpoint(cfg.get('cal_0'), st)
+        endpoints[st] = (c100, c0)
+        print(f"  {st:16s}: 100%={c100:.4f} ({src100}), 0%={c0:.4f} ({src0})")
+    print("=" * 60)
+
+    stats = {}
+    figs_to_show = []
+    state_metrics = {}
+
+    nominal_soc_map = {
+        'fresh': 100.0,
+        'discharged-15h': 75.0,
+        'discharged-30h': 50.0,
+        'discharged-45h': 25.0,
+        'discharged-80h': 0.0,
+    }
+
+    for st in STATES:
+        out_dir = STATE_OUT_DIRS[st]
+        c100, c0 = endpoints[st]
+        if mu_rot.get(st) is None or roi_disp.get(st) is None or c100 is None or c0 is None:
+            print(f"Warning: {st}: insufficient data, skipping")
+            continue
+        if c100 <= c0:
+            print(f"Warning: {st}: invalid endpoints (100% <= 0%)")
+            continue
+
+        soc = compute_soc(mu_rot[st], c100, c0)
+        sm = apply_mask(soc, roi_disp[st])
+        stt = compute_stats(sm)
+        stats[st] = stt
+
+        metrics = _compute_avg_mu_and_density(mu_rot[st], Pe_rot.get(st), roi_disp[st])
+        if metrics is not None:
+            avg_mu, avg_rho, used_pe = metrics
+        else:
+            mask_st = roi_to_mask(roi_disp[st], mu_rot[st].shape)
+            vals_st = mu_rot[st][mask_st]
+            avg_mu = float(np.mean(vals_st)) if vals_st.size > 0 else c100
+            avg_rho = avg_mu / MU_TO_RHO_DIVISOR
+            used_pe = False
+
+        state_metrics[st] = {
+            'mu': avg_mu,
+            'rho': avg_rho,
+            'soc_measured': stt['mean'] if stt else None,
+            'soc_nominal': nominal_soc_map.get(st, 0.0),
+            'used_pe': used_pe,
+        }
+        src_txt = "Pe conversion" if used_pe else f"mu/{MU_TO_RHO_DIVISOR:.2f}"
+        print(
+            f"  Transition metric {st}: ROI mean mu={avg_mu:.4f} cm^-1, "
+            f"effective density={avg_rho:.4f} g/cm^3 ({src_txt})"
+        )
+
+        display_mu = avg_mu
+
+        fig = create_soc_figure(
+            st, mu_rot[st], sm, roi_disp[st], stt, display_mu,
+            os.path.join(out_dir, f"SOC_display_{st}.png")
+        )
+        figs_to_show.append(fig)
+        if stt:
+            print(f"{st}: SOC mean={stt['mean']:.2f}%, std={stt['std']:.2f}%")
+
+        if stt is not None:
+            save_single_state_stats(
+                st, stt, c100, c0, "Endpoint analysis", roi_dict.get(st),
+                os.path.join(out_dir, f"SOC_stats_{st}.txt"),
+                avg_mu=avg_mu
+            )
+            fig_h = plot_histogram(
+                sm, f"{st} — Local SOC Histogram",
+                os.path.join(out_dir, f"SOC_histogram_{st}.png"), stt
+            )
+            if fig_h is not None:
+                figs_to_show.append(fig_h)
+
+        if low_rot.get(st) is not None:
+            fig_sc = save_dual_energy_scatter_by_soc(
+                st, low_rot[st], mu_rot[st], soc, roi_disp[st],
+                os.path.join(out_dir, f"DualEnergy_Scatter_{st}.png")
+            )
+            if fig_sc is not None:
+                figs_to_show.append(fig_sc)
+        else:
+            print(f"Info: {st}: Low-energy bin group mu not provided, skipping energy-bin scatter plot.")
+
+    if SAVE_TRANSITION_SUMMARY and len(state_metrics) >= 2:
+        fig_sum = create_soc_transition_summary_figure(
+            state_metrics, TRANSITION_SUMMARY_FILENAME
+        )
+        if fig_sum is not None:
+            figs_to_show.append(fig_sum)
+
+    pairs = [
+        ('fresh', 'discharged-80h'),
+        ('fresh', 'discharged-15h'),
+        ('fresh', 'discharged-30h'),
+        ('fresh', 'discharged-45h'),
+    ]
+    for state_a, state_b in pairs:
+        if mu_rot.get(state_a) is None or mu_rot.get(state_b) is None:
+            continue
+        if Pe_rot.get(state_a) is None or Pe_rot.get(state_b) is None:
+            continue
+        if stats.get(state_a) is None or stats.get(state_b) is None:
+            continue
+        cal_a = endpoints[state_a][0]
+        cal_b = endpoints[state_a][1]
+        outpath = os.path.join(
+            STATE_OUT_DIRS[state_b],
+            f"Pe_vs_mu_{state_a}_vs_{state_b}.png"
+        )
+        fig = create_pe_mu_pair_figure(
+            state_a, state_b, mu_rot[state_a], mu_rot[state_b],
+            Pe_rot[state_a], Pe_rot[state_b], roi_disp[state_a], roi_disp[state_b],
+            cal_a, cal_b, stats[state_a], stats[state_b], outpath
+        )
+        if fig:
+            figs_to_show.append(fig)
+
+    return figs_to_show
+
+
+def main():
+    print("===== 5-State SOC Analysis Tool (Photon-Counting CT Energy-Bin Version) =====")
+    base_energy = read_energy_txt()
+    en, filenames, F_arr, G_arr = read_setting1_params()
+    if en is None:
+        return
+    ox, oy, r = en[1], en[2], en[3]
+
+    choice = gui_mode_selector()
+    if choice is None:
+        return
+
+    do_soc = (choice in ('2', '3'))
+    generate = (choice in ('1', '2'))
+
+    if generate:
+        for st in STATES:
+            folder = STATE_FOLDERS[st]
+            if not os.path.isdir(folder):
+                print(f"Warning: Input folder does not exist, skipping: {folder}")
+                continue
+            generate_raw_and_txt(st, folder, base_energy, en, filenames, F_arr, G_arr, ox, oy, r)
+
+    figs_to_show = []
+    if do_soc:
+        print("\n===== SOC Analysis =====")
+        mu_dict, Pe_dict, low_dict, roi_dict, cal_box = {}, {}, {}, {}, {}
+        for st in STATES:
+            out_dir = STATE_OUT_DIRS[st]
+            mu_path = os.path.join(out_dir, f"HighEnergyMu_{st}.raw")
+            cal_path = os.path.join(out_dir, f"calibration_{st}.txt")
+            pe_path = os.path.join(out_dir, f"Pe_{st}.npy")
+            low_path = os.path.join(out_dir, f"low_energy_mu_{st}.npy")
+
+            if not os.path.isfile(mu_path) or not os.path.isfile(cal_path):
+                print(f"Warning: {st}: Preprocessed data insufficient, skipping")
+                mu_dict[st] = None
+                Pe_dict[st] = None
+                low_dict[st] = None
+                roi_dict[st] = None
+                cal_box[st] = None
+                continue
+
+            mu_dict[st] = read_double_raw(mu_path)
+            cal_box[st] = read_calibration(cal_path)
+            Pe_dict[st] = np.load(pe_path) if os.path.isfile(pe_path) else None
+            if os.path.isfile(low_path):
+                low_dict[st] = np.load(low_path)
+                print(f"[OK] Loaded low-energy bin group: {low_path}")
+            else:
+                low_dict[st] = None
+                print(f"Info: No low-energy bin group mu: {low_path}")
+
+            print(f"\n--- {st}: Select Cathode Region ---")
+            roi_dict[st] = select_roi_interactive(mu_dict[st], title=f"{st} - SOC Analysis")
+            if roi_dict[st] is None:
+                print(f"Warning: {st}: ROI not acquired")
+
+        figs_to_show = perform_soc_analysis_all_states(
+            mu_dict, Pe_dict, roi_dict, cal_box, low_dict
+        )
+
+    print(f"\nAll completed! Figures saved: {len(figs_to_show)}")
+    if figs_to_show and SHOW_FIGURES:
+        print("* Close each window to show the next figure. Press Ctrl+C to terminate all.")
+        try:
+            plt.show(block=True)
+        except KeyboardInterrupt:
+            print("\n[Interrupted] Skipped figure display (files already saved)")
+    else:
+        print("* SHOW_FIGURES=False, figures saved only.")
+
+
+if __name__ == "__main__":
+    main()
