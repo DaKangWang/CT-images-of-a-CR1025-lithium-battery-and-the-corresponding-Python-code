@@ -1,0 +1,1278 @@
+# -*- coding: utf-8 -*-
+"""
+X-ray CT Material Analysis / rho_e-Zeff & Material Identification
+Pure English version.
+
+Material distribution figure:
+  [Left]  Colored ρe image (jet) + Cathode ROI highlight box
+  [Right] Material identification result map
+"""
+
+import os
+import math
+import numpy as np
+import cv2
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.patches import Rectangle, Patch
+from matplotlib.colors import BoundaryNorm, ListedColormap
+from matplotlib.widgets import Slider, Button
+from pathlib import Path
+
+plt.rcParams['font.sans-serif'] = ['DejaVu Sans', 'Arial']
+plt.rcParams['axes.unicode_minus'] = False
+
+STATES = [
+    'fresh',
+    'discharged-15h',
+    'discharged-30h',
+    'discharged-45h',
+    'discharged-80h',
+]
+
+ENERGY_FALLBACK = [
+    38.55, 42.64, 46.72, 50.80, 54.88,
+    58.96, 63.04, 67.12, 71.20, 75.28,
+    79.37, 83.45, 87.53, 91.61, 95.69,
+    99.77, 103.85, 107.93, 112.01, 116.10,
+]
+
+GAIN_REF_PERCENTILE = 99.0
+
+MATERIALS = [
+    {'name': 'LiMetal',   'pe': 0.65e23, 'zeff': 3.0, 'alpha': 1.0, 'beta': 0.0, 'r': 255, 'g': 0,   'b': 0},
+    {'name': 'MnO2',      'pe': 1.20e23, 'zeff': 8.5, 'alpha': 0.0, 'beta': 1.0, 'r': 0,   'g': 0,   'b': 255},
+    {'name': 'Li0.1MnO2', 'pe': 1.15e23, 'zeff': 8.2, 'alpha': 0.1, 'beta': 0.9, 'r': 0,   'g': 50,  'b': 255},
+    {'name': 'Li0.2MnO2', 'pe': 1.10e23, 'zeff': 7.9, 'alpha': 0.2, 'beta': 0.8, 'r': 0,   'g': 100, 'b': 255},
+    {'name': 'Li0.3MnO2', 'pe': 1.05e23, 'zeff': 7.6, 'alpha': 0.3, 'beta': 0.7, 'r': 0,   'g': 150, 'b': 255},
+    {'name': 'Li0.4MnO2', 'pe': 1.00e23, 'zeff': 7.3, 'alpha': 0.4, 'beta': 0.6, 'r': 0,   'g': 200, 'b': 255},
+    {'name': 'Li0.5MnO2', 'pe': 0.95e23, 'zeff': 7.0, 'alpha': 0.5, 'beta': 0.5, 'r': 0,   'g': 255, 'b': 255},
+    {'name': 'Li0.6MnO2', 'pe': 0.90e23, 'zeff': 6.7, 'alpha': 0.6, 'beta': 0.4, 'r': 0,   'g': 255, 'b': 200},
+    {'name': 'Li0.7MnO2', 'pe': 0.85e23, 'zeff': 6.4, 'alpha': 0.7, 'beta': 0.3, 'r': 0,   'g': 255, 'b': 150},
+    {'name': 'Li0.8MnO2', 'pe': 0.80e23, 'zeff': 6.1, 'alpha': 0.8, 'beta': 0.2, 'r': 0,   'g': 255, 'b': 100},
+    {'name': 'Li0.9MnO2', 'pe': 0.75e23, 'zeff': 5.8, 'alpha': 0.9, 'beta': 0.1, 'r': 0,   'g': 255, 'b': 50},
+    {'name': 'LiMnO2',    'pe': 0.70e23, 'zeff': 5.5, 'alpha': 1.0, 'beta': 0.0, 'r': 0,   'g': 255, 'b': 0},
+]
+
+T = {
+    'pe_adj_title': 'ρe Image Adjustment',
+    'pe_adj_hint': 'Adjust rotation/shift with sliders, then click "OK"',
+    'slider_angle': 'Rotation (°)',
+    'slider_sx': 'Shift X (px)',
+    'slider_sy': 'Shift Y (px)',
+    'btn_ok': 'OK',
+    'pe_zeff_suptitle': '{state} — ρe / Zeff Distribution',
+    'title_rhoe': 'Electron Density ρe',
+    'title_zeff': 'Effective Atomic Number Zeff',
+    'cbar_rhoe': 'ρe',
+    'cbar_zeff': 'Zeff',
+    'roi_title': 'Select sequentially: Cathode -> Separator -> SUS Casing -> Anode',
+    'step_cathode': 'Cathode',
+    'step_separator': 'Separator',
+    'step_casing': 'SUS Casing',
+    'step_anode': 'Anode Li Metal',
+    'prompt_step': '[{state}] Step {i}/{n}: Select {label} — drag with left mouse button, release to confirm',
+    'prompt_extra_sep': ' (thin separator: 1-2 px wide strip accepted; zoom in if needed)',
+    'prompt_extra_anode': ' (select the Li metal anode region)',
+    'btn_undo': 'Undo',
+    'btn_skip': 'Skip',
+    'info_none': 'Current coords: none',
+    'info_roi': 'Current coords: X={x0}-{x1}, Y={y0}-{y1}',
+    'warn_small': 'ROI too small (single point or area 0). Drag at least 1x2 pixels.',
+    'legend_anode': 'Anode_Li_metal Zeff',
+    'legend_cathode_fresh': 'Cathode_MnO2 Zeff',
+    'legend_cathode_disc': 'Cathode_LixMnO2 Zeff',
+    'legend_separator': 'Separator Zeff',
+    'legend_casing': 'SUS_casing_left Zeff',
+    'scatter_title_a': '(a) Color scatter plot of fresh battery',
+    'scatter_title_b': '(b) Color scatter plot of {state} battery',
+    'unknown': 'Unknown',
+    'mat_dist_title': '{state} — Material Distribution (Cathode ROI)',
+    'x_pixel': 'X (pixel)',
+    'y_pixel': 'Y (pixel)',
+    'rhoe_vs_zeff_mat': '{state} — ρe vs Zeff (by material)',
+    'material_pct': '{state} — Material Percentage',
+    'percentage': 'Percentage (%)',
+    'no_mat': 'No material identified',
+    'summary_alpha_title': 'Cathode mean alpha across states',
+    'summary_rhoe_title': 'Cathode mean ρe across states',
+    'summary_zeff_title': 'Cathode mean Zeff across states',
+    'mean_alpha': 'mean alpha',
+    'mean_rhoe': 'mean ρe (e/cm3)',
+    'mean_zeff': 'mean Zeff',
+    'left_panel_title': '{state} — Cathode ROI (ρe Image)',
+    'right_panel_title': '{state} — Material Identification Result',
+}
+
+
+def disp_mat(name):
+    if name == 'Unknown':
+        return T['unknown']
+    return name
+
+
+def read_energy_txt():
+    try:
+        arr = np.loadtxt('energy.txt').flatten()
+        if arr.size >= 20:
+            arr = arr[:20].astype(float)
+            if np.nanmax(arr) < 10.0:
+                arr = arr * 1000.0
+            return arr
+    except Exception:
+        pass
+    return np.array(ENERGY_FALLBACK, dtype=float)
+
+
+def read_setting1_params():
+    try:
+        with open('setting1.txt', 'r', encoding='utf-8', errors='ignore') as f:
+            raw_lines = [l.strip() for l in f.readlines()]
+        lines = [l for l in raw_lines if l and not l.startswith('#')]
+        en = []
+        idx = 0
+        while len(en) < 4 and idx < len(lines):
+            parts = lines[idx].split()
+            if parts:
+                try:
+                    en.append(float(parts[0]))
+                except Exception:
+                    pass
+            idx += 1
+        if len(en) < 4:
+            return None, None, None, None
+
+        filenames, F_list, G_list = [], [], []
+        while idx < len(lines) and len(filenames) < 20:
+            parts = lines[idx].split()
+            idx += 1
+            if len(parts) < 3:
+                continue
+            try:
+                fname = os.path.basename(parts[0])
+                Fv = float(parts[1])
+                Gv = float(parts[2])
+            except Exception:
+                continue
+            filenames.append(fname)
+            F_list.append(Fv)
+            G_list.append(Gv)
+        return en, filenames, np.array(F_list, dtype=float), np.array(G_list, dtype=float)
+    except Exception as e:
+        print('setting1.txt read failed:', e)
+        return None, None, None, None
+
+
+def detect_shape_from_raw(filepath):
+    size = os.path.getsize(filepath)
+    if size % 8 != 0:
+        raise ValueError('raw file size is not a multiple of 8: ' + filepath)
+    n = size // 8
+    root = int(round(math.sqrt(n)))
+    if root * root == n:
+        return (root, root)
+    best = (1, n)
+    for w in range(2, int(math.sqrt(n)) + 1):
+        if n % w == 0:
+            h = n // w
+            if abs(h - w) < abs(best[1] - best[0]):
+                best = (w, h)
+    return (best[1], best[0])
+
+
+def read_double_raw(filepath, shape=None):
+    if shape is None:
+        shape = detect_shape_from_raw(filepath)
+    data = np.fromfile(filepath, dtype=np.float64)
+    return data.reshape(shape)
+
+
+def load_raw_files_from_list(folder, filenames):
+    arrs = []
+    for fname in filenames:
+        p = os.path.join(folder, fname)
+        if not os.path.isfile(p):
+            p2 = os.path.join(folder, os.path.basename(fname))
+            if os.path.isfile(p2):
+                p = p2
+            else:
+                raise FileNotFoundError('Cannot find raw file: ' + p)
+        arrs.append(read_double_raw(p))
+    shape0 = arrs[0].shape
+    for a in arrs:
+        if a.shape != shape0:
+            raise ValueError('Raw image dimensions are inconsistent within the same state')
+    return np.stack(arrs, axis=0)
+
+
+def compute_rhoe_zeff(stack, F_arr, G_arr):
+    K, H, W = stack.shape
+    f = F_arr[:K].astype(float) * 1e20
+    g = G_arr[:K].astype(float) * 1e20
+    g_safe = np.where(np.abs(g) < 1e-30, 1e-30, g)
+    fg = f / g_safe
+    z_g = stack / g_safe[:, None, None]
+
+    A00 = float(K)
+    A01 = float(np.sum(fg))
+    A02 = np.sum(z_g, axis=0)
+    A11 = float(np.sum(fg * fg))
+    A12 = np.sum(fg[:, None, None] * z_g, axis=0)
+
+    denom = A00 * A11 - A01 * A01
+    if abs(denom) < 1e-10:
+        return np.zeros((H, W)), np.zeros((H, W))
+
+    a0 = (A02 * A11 - A01 * A12) / denom
+    a1 = (A00 * A12 - A01 * A02) / denom
+
+    rhoe = a0 * 1e20
+    zeff = np.zeros_like(rhoe)
+    mask = np.abs(a0) > 1e-20
+    zeff[mask] = np.abs(a1[mask] / a0[mask]) ** 0.25
+    return rhoe, zeff
+
+
+def apply_transformations(image, angle, shift_x, shift_y):
+    img = image.astype(np.float64)
+    if angle is not None and abs(angle) > 1e-6:
+        h, w = img.shape
+        center = (w / 2.0, h / 2.0)
+        M = cv2.getRotationMatrix2D(center, angle, 1.0)
+        img = cv2.warpAffine(
+            img.astype(np.float32), M, (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0
+        ).astype(np.float64)
+    if shift_x:
+        img = np.roll(img, int(shift_x), axis=1)
+    if shift_y:
+        img = np.roll(img, int(shift_y), axis=0)
+    return img
+
+
+class RhoeAdjuster:
+    def __init__(self, image, title=None):
+        self.image = np.nan_to_num(image.astype(np.float64))
+        self.result = (0.0, 0, 0)
+        self._closed = False
+        if title is None:
+            title = T['pe_adj_title']
+
+        vmin = np.percentile(self.image, 2)
+        vmax = np.percentile(self.image, 98)
+        if vmax <= vmin:
+            vmax = vmin + 1e-6
+
+        self.fig = plt.figure(figsize=(8.5, 10.5))
+        self.ax = self.fig.add_axes([0.08, 0.30, 0.84, 0.62])
+        self.im = self.ax.imshow(self.image, cmap='jet', vmin=vmin, vmax=vmax, interpolation='bilinear')
+        self.ax.set_title(title + '\n' + T['pe_adj_hint'], fontsize=12, pad=12)
+        self.ax.axis('off')
+
+        self.ax_angle = self.fig.add_axes([0.20, 0.20, 0.60, 0.035])
+        self.ax_sx = self.fig.add_axes([0.20, 0.13, 0.60, 0.035])
+        self.ax_sy = self.fig.add_axes([0.20, 0.06, 0.60, 0.035])
+        self.ax_ok = self.fig.add_axes([0.36, 0.01, 0.28, 0.04])
+
+        self.sl_angle = Slider(self.ax_angle, T['slider_angle'], -180.0, 180.0, valinit=0.0, valstep=0.5)
+        self.sl_angle.on_changed(self._update)
+        self.sl_sx = Slider(self.ax_sx, T['slider_sx'], -50, 50, valinit=0, valstep=1)
+        self.sl_sx.on_changed(self._update)
+        self.sl_sy = Slider(self.ax_sy, T['slider_sy'], -50, 50, valinit=0, valstep=1)
+        self.sl_sy.on_changed(self._update)
+        self.btn_ok = Button(self.ax_ok, T['btn_ok'], color='lightgreen', hovercolor='lime')
+        self.btn_ok.on_clicked(lambda e: self._confirm())
+        self.fig.canvas.mpl_connect('close_event', self._on_close)
+
+    def _update(self, val=None):
+        angle = self.sl_angle.val
+        sx = int(self.sl_sx.val)
+        sy = int(self.sl_sy.val)
+        processed = apply_transformations(self.image, angle, sx, sy)
+        self.im.set_data(processed)
+        self.fig.canvas.draw_idle()
+
+    def _confirm(self):
+        self.result = (float(self.sl_angle.val), int(self.sl_sx.val), int(self.sl_sy.val))
+        self._closed = True
+        print('[OK] angle={:.2f}, sx={}, sy={}'.format(*self.result))
+        plt.close(self.fig)
+
+    def _on_close(self, event):
+        if self._closed:
+            return
+        self._closed = True
+        self.result = (float(self.sl_angle.val), int(self.sl_sx.val), int(self.sl_sy.val))
+        print('[Auto-confirm] angle={:.2f}, sx={}, sy={}'.format(*self.result))
+
+    def show(self):
+        plt.show(block=True)
+        return self.result
+
+
+def show_rhoe_zeff(rhoe, zeff, state, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, 5.8))
+    fig.suptitle(T['pe_zeff_suptitle'].format(state=state), fontsize=14, fontweight='bold')
+
+    vmin1, vmax1 = np.percentile(rhoe, 2), np.percentile(rhoe, 98)
+    vmin2, vmax2 = np.percentile(zeff, 2), np.percentile(zeff, 98)
+    if vmax1 <= vmin1:
+        vmax1 = vmin1 + 1e-6
+    if vmax2 <= vmin2:
+        vmax2 = vmin2 + 1e-6
+
+    im1 = ax1.imshow(rhoe, cmap='jet', vmin=vmin1, vmax=vmax1, interpolation='bilinear')
+    ax1.set_title(T['title_rhoe'], fontsize=12, pad=10)
+    ax1.axis('off')
+    fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.04, label=T['cbar_rhoe'])
+
+    im2 = ax2.imshow(zeff, cmap='jet', vmin=vmin2, vmax=vmax2, interpolation='bilinear')
+    ax2.set_title(T['title_zeff'], fontsize=12, pad=10)
+    ax2.axis('off')
+    fig.colorbar(im2, ax=ax2, fraction=0.046, pad=0.04, label=T['cbar_zeff'])
+
+    fig.subplots_adjust(left=0.04, right=0.96, top=0.84, bottom=0.04, wspace=0.28)
+    path = os.path.join(out_dir, f'Rhoe_Zeff_{state}.png')
+    fig.savefig(path, dpi=300, bbox_inches='tight', pad_inches=0.2)
+    plt.show(block=False)
+    plt.pause(0.15)
+    return fig
+
+
+def select_multi_rois_interactive(image, state, title=None):
+    img = np.nan_to_num(image.astype(np.float64))
+    H, W = img.shape
+    vmin = np.percentile(img, 2)
+    vmax = np.percentile(img, 98)
+    if vmax <= vmin:
+        vmax = vmin + 1e-6
+
+    steps = [
+        ('cathode',   T['step_cathode'],   '#e41a1c'),
+        ('separator', T['step_separator'], '#9467bd'),
+        ('casing',    T['step_casing'],    '#8bc34a'),
+        ('anode',     T['step_anode'],     '#1f77b4'),
+    ]
+
+    fig = plt.figure(figsize=(10.2, 8.0))
+    ax = fig.add_axes([0.06, 0.15, 0.88, 0.74])
+    ax.imshow(img, cmap='jet', vmin=vmin, vmax=vmax, interpolation='bilinear')
+    ax.axis('off')
+
+    sd = {
+        'step': 0,
+        'start': None,
+        'temp_patches': [],
+        'rois': {},
+        'persistent': {},
+        'finished': False
+    }
+
+    if title is None:
+        title = T['roi_title']
+
+    prompt = fig.text(
+        0.5, 0.955, title, ha='center', va='center', fontsize=10.5, fontweight='bold', color='black'
+    )
+    info = fig.text(
+        0.5, 0.095, T['info_none'], ha='center', va='center', fontsize=10, color='black',
+        bbox=dict(facecolor='lightyellow', edgecolor='black', alpha=0.9)
+    )
+
+    def clear_temp():
+        for p in sd['temp_patches']:
+            try:
+                p.remove()
+            except Exception:
+                pass
+        sd['temp_patches'] = []
+
+    def update_temp(x0, y0, x1, y1, ls='--'):
+        try:
+            clear_temp()
+            xx = min(x0, x1)
+            yy = min(y0, y1)
+            w = abs(x1 - x0)
+            h = abs(y1 - y0)
+            if w <= 0 or h <= 0:
+                return
+            color = steps[min(sd['step'], len(steps) - 1)][2]
+            p_black = Rectangle((xx, yy), w, h, edgecolor='black', facecolor='none',
+                                linewidth=4.5, linestyle='-', zorder=8)
+            p_color = Rectangle((xx, yy), w, h, edgecolor=color, facecolor='none',
+                                linewidth=2.5, linestyle=ls, zorder=9)
+            ax.add_patch(p_black)
+            ax.add_patch(p_color)
+            sd['temp_patches'] = [p_black, p_color]
+            info.set_text(T['info_roi'].format(x0=int(round(xx)), x1=int(round(xx + w)),
+                                               y0=int(round(yy)), y1=int(round(yy + h))))
+            fig.canvas.draw_idle()
+        except Exception as e:
+            print('update_temp error:', e)
+
+    def remove_persistent(key):
+        objs = sd['persistent'].pop(key, None)
+        if objs:
+            for o in objs:
+                try:
+                    o.remove()
+                except Exception:
+                    pass
+
+    def refresh_prompt():
+        if sd['step'] >= len(steps):
+            return
+        key, label, _ = steps[sd['step']]
+        extra = ''
+        if key == 'separator':
+            extra = T['prompt_extra_sep']
+        elif key == 'anode':
+            extra = T['prompt_extra_anode']
+        prompt.set_text(
+            T['prompt_step'].format(state=state, i=sd['step'] + 1, n=len(steps), label=label) + extra
+        )
+        fig.canvas.draw_idle()
+
+    def finish_step(roi_rect):
+        try:
+            clear_temp()
+            key, label, color = steps[sd['step']]
+            sd['rois'][key] = roi_rect
+            x0, x1, y0, y1 = roi_rect
+            w = x1 - x0
+            h = y1 - y0
+            p1 = Rectangle((x0, y0), w, h, edgecolor='black', facecolor='none',
+                           linewidth=4.5, linestyle='-', zorder=10)
+            p2 = Rectangle((x0, y0), w, h, edgecolor=color, facecolor='none',
+                           linewidth=2.4, linestyle='-', zorder=11)
+            ax.add_patch(p1)
+            ax.add_patch(p2)
+            txt = ax.text(x0, max(0, y0 - 1), label, color=color, fontsize=9, fontweight='bold',
+                          bbox=dict(facecolor='white', edgecolor=color, alpha=0.85, pad=1), zorder=12)
+            sd['persistent'][key] = [p1, p2, txt]
+
+            sd['step'] += 1
+            sd['start'] = None
+
+            if sd['step'] >= len(steps):
+                sd['finished'] = True
+                plt.close(fig)
+                return
+            refresh_prompt()
+        except Exception as e:
+            print('finish_step error:', e)
+
+    def undo_last(event=None):
+        if sd['finished'] or sd['step'] <= 0:
+            return
+        sd['step'] -= 1
+        key, _, _ = steps[sd['step']]
+        if key in sd['rois']:
+            del sd['rois'][key]
+        remove_persistent(key)
+        clear_temp()
+        sd['start'] = None
+        refresh_prompt()
+
+    def skip_current(event=None):
+        if sd['finished'] or sd['step'] >= len(steps):
+            return
+        key, _, _ = steps[sd['step']]
+        sd['rois'].pop(key, None)
+        remove_persistent(key)
+        clear_temp()
+        sd['step'] += 1
+        sd['start'] = None
+        if sd['step'] >= len(steps):
+            sd['finished'] = True
+            plt.close(fig)
+            return
+        refresh_prompt()
+
+    ax_undo = fig.add_axes([0.26, 0.02, 0.20, 0.035])
+    btn_undo = Button(ax_undo, T['btn_undo'], color='lightblue', hovercolor='skyblue')
+    btn_undo.on_clicked(undo_last)
+
+    ax_skip = fig.add_axes([0.54, 0.02, 0.20, 0.035])
+    btn_skip = Button(ax_skip, T['btn_skip'], color='wheat', hovercolor='gold')
+    btn_skip.on_clicked(skip_current)
+
+    def on_press(event):
+        try:
+            if sd['finished']:
+                return
+            if event.inaxes == ax and event.xdata is not None and event.button == 1:
+                sd['start'] = (event.xdata, event.ydata)
+        except Exception as e:
+            print('on_press error:', e)
+
+    def on_motion(event):
+        try:
+            if sd['finished'] or sd['start'] is None:
+                return
+            if event.inaxes == ax and event.xdata is not None:
+                x0, y0 = sd['start']
+                update_temp(x0, y0, event.xdata, event.ydata, ls='--')
+        except Exception as e:
+            print('on_motion error:', e)
+
+    def on_release(event):
+        try:
+            if sd['finished'] or sd['start'] is None:
+                return
+            x0, y0 = sd['start']
+            if event.xdata is None or event.ydata is None:
+                x1, y1 = x0, y0
+            else:
+                x1, y1 = event.xdata, event.ydata
+            clear_temp()
+            x_min, x_max = sorted([x0, x1])
+            y_min, y_max = sorted([y0, y1])
+            x_min = max(0.0, min(W - 1.0, x_min))
+            x_max = max(0.0, min(W - 1.0, x_max))
+            y_min = max(0.0, min(H - 1.0, y_min))
+            y_max = max(0.0, min(H - 1.0, y_max))
+            rx0 = int(round(x_min)); rx1 = int(round(x_max))
+            ry0 = int(round(y_min)); ry1 = int(round(y_max))
+            if rx1 < rx0:
+                rx0, rx1 = rx1, rx0
+            if ry1 < ry0:
+                ry0, ry1 = ry1, ry0
+            width_px = rx1 - rx0 + 1
+            height_px = ry1 - ry0 + 1
+            area_px = width_px * height_px
+            if area_px < 2 or (width_px == 1 and height_px == 1):
+                sd['start'] = None
+                info.set_text(T['warn_small'])
+                fig.canvas.draw_idle()
+                return
+            finish_step((rx0, rx1, ry0, ry1))
+        except Exception as e:
+            print('on_release error:', e)
+            sd['start'] = None
+
+    def on_close(evt):
+        sd['finished'] = True
+        clear_temp()
+
+    fig.canvas.mpl_connect('button_press_event', on_press)
+    fig.canvas.mpl_connect('motion_notify_event', on_motion)
+    fig.canvas.mpl_connect('button_release_event', on_release)
+    fig.canvas.mpl_connect('close_event', on_close)
+
+    refresh_prompt()
+    plt.show(block=True)
+
+    if not sd['rois']:
+        return None
+    print(f'[{state}] Selected ROIs:')
+    for k, v in sd['rois'].items():
+        print(f'  {k}: X={v[0]}-{v[1]}, Y={v[2]}-{v[3]}')
+    return sd['rois']
+
+
+def roi_to_slice(roi_tuple, shape):
+    H, W = shape
+    x0, x1, y0, y1 = roi_tuple
+    x0 = max(0, min(W - 1, int(x0)))
+    x1 = max(0, min(W - 1, int(x1)))
+    y0 = max(0, min(H - 1, int(y0)))
+    y1 = max(0, min(H - 1, int(y1)))
+    if x1 < x0:
+        x0, x1 = x1, x0
+    if y1 < y0:
+        y0, y1 = y1, y0
+    return slice(y0, y1 + 1), slice(x0, x1 + 1)
+
+
+def roi_mean_rhoe_zeff(rhoe, zeff, roi_tuple):
+    if roi_tuple is None:
+        return None, None
+    ys, xs = roi_to_slice(roi_tuple, rhoe.shape)
+    r_roi = rhoe[ys, xs]
+    z_roi = zeff[ys, xs]
+    valid = (r_roi > 0) & (r_roi < 1e30) & (z_roi > 0) & (z_roi < 100) & np.isfinite(r_roi) & np.isfinite(z_roi)
+    if not np.any(valid):
+        return None, None
+    return float(np.mean(r_roi[valid])), float(np.mean(z_roi[valid]))
+
+
+def create_color_scatter_plot(rhoe, zeff, rois, state, save_path=None):
+    is_fresh = (state == 'fresh')
+    label_map = {
+        'anode':     (T['legend_anode'],           '#1f77b4'),
+        'cathode':   (T['legend_cathode_fresh'] if is_fresh else T['legend_cathode_disc'], '#d62728'),
+        'separator': (T['legend_separator'],       '#9467bd'),
+        'casing':    (T['legend_casing'],          '#8bc34a'),
+    }
+
+    max_pts = 600
+    fig, ax = plt.subplots(figsize=(8.2, 7.2))
+    xs_all, ys_all = [], []
+
+    order = ['anode', 'cathode', 'separator', 'casing']
+    for key in order:
+        if key not in rois or rois[key] is None:
+            continue
+        ys, xs = roi_to_slice(rois[key], rhoe.shape)
+        r_vals = rhoe[ys, xs].ravel()
+        z_vals = zeff[ys, xs].ravel()
+        valid = (r_vals > 0) & (r_vals < 1e30) & (z_vals > 0) & (z_vals < 100) & np.isfinite(r_vals) & np.isfinite(z_vals)
+        r_vals = r_vals[valid]
+        z_vals = z_vals[valid]
+        if r_vals.size == 0:
+            continue
+        if r_vals.size > max_pts:
+            idx = np.linspace(0, r_vals.size - 1, max_pts).astype(int)
+            r_vals = r_vals[idx]
+            z_vals = z_vals[idx]
+
+        label, color = label_map[key]
+        ax.scatter(r_vals, z_vals, s=22, c=color, label=label, alpha=0.85, edgecolors='none')
+        xs_all.append(r_vals)
+        ys_all.append(z_vals)
+
+    if xs_all:
+        xs_cat = np.concatenate(xs_all)
+        ys_cat = np.concatenate(ys_all)
+        x_max = max(2.0e24, float(np.percentile(xs_cat, 99.5)) * 1.05)
+        y_max = max(50.0, float(np.percentile(ys_cat, 99.5)) * 1.05)
+    else:
+        x_max, y_max = 2.0e24, 50.0
+
+    ax.set_xlim(0, x_max)
+    ax.set_ylim(0, y_max)
+    ax.set_xlabel('ρe', fontsize=12)
+    ax.set_ylabel('Zeff', fontsize=12)
+    ax.grid(True, color='lightgray', linestyle='-', linewidth=0.8)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+
+    if is_fresh:
+        ax.set_title(T['scatter_title_a'], fontsize=15, pad=14)
+    else:
+        ax.set_title(T['scatter_title_b'].format(state=state), fontsize=15, pad=14)
+
+    handles, labels = ax.get_legend_handles_labels()
+    if handles:
+        ax.legend(handles, labels, loc='upper center', bbox_to_anchor=(0.5, -0.14),
+                  ncol=min(4, len(handles)), frameon=False, fontsize=10, handletextpad=0.3)
+
+    plt.tight_layout()
+    if save_path:
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        fig.savefig(save_path, dpi=300, bbox_inches='tight', pad_inches=0.25)
+        print(f'Color scatter saved: {save_path}')
+    return fig
+
+
+class CTMaterialAnalyzer:
+    def __init__(self, width, height, state_name, cathode_roi,
+                 rhoe_image=None, zeff_image=None):
+        self.width = width
+        self.height = height
+        self.state_name = state_name
+        self.state = 'fresh' if state_name == 'fresh' else 'discharged'
+        self.roi = cathode_roi
+        self.rhoe_image = rhoe_image
+        self.zeff_image = zeff_image
+
+        self.material_colors = {
+            'Unknown': (200/255, 200/255, 200/255),
+            'LiMetal': (255/255, 0/255, 0/255),
+            'MnO2': (0/255, 0/255, 255/255),
+            'Li0.1MnO2': (0/255, 50/255, 255/255),
+            'Li0.2MnO2': (0/255, 100/255, 255/255),
+            'Li0.3MnO2': (0/255, 150/255, 255/255),
+            'Li0.4MnO2': (0/255, 200/255, 255/255),
+            'Li0.5MnO2': (0/255, 255/255, 255/255),
+            'Li0.6MnO2': (0/255, 255/255, 200/255),
+            'Li0.7MnO2': (0/255, 255/255, 150/255),
+            'Li0.8MnO2': (0/255, 255/255, 100/255),
+            'Li0.9MnO2': (0/255, 255/255, 50/255),
+            'LiMnO2': (0/255, 255/255, 0/255),
+        }
+        self.rhoe_col = 'Pe'
+
+    def load_material_data(self, csv_file):
+        try:
+            self.df = pd.read_csv(csv_file)
+        except Exception as e:
+            print('Failed to read material CSV:', e)
+            return False
+        if 'Pe' in self.df.columns:
+            self.rhoe_col = 'Pe'
+        elif 'rho_e' in self.df.columns:
+            self.rhoe_col = 'rho_e'
+        if self.state == 'discharged' and 'Material' in self.df.columns:
+            self.df.loc[self.df['Material'] == 'LiMetal', 'Material'] = 'Unknown'
+        return True
+
+    def _draw_roi(self, ax):
+        if self.roi is None:
+            return
+        x0, x1, y0, y1 = self.roi
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0,
+                               linewidth=4.0, edgecolor='black', facecolor='none', linestyle='-'))
+        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0,
+                               linewidth=2.0, edgecolor='white', facecolor='none', linestyle='--'))
+
+    def _draw_cathode_roi_highlight(self, ax):
+        if self.roi is None:
+            return
+        x0, x1, y0, y1 = self.roi
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0,
+                               linewidth=4.0, edgecolor='yellow',
+                               facecolor='none', linestyle='-'))
+        ax.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0,
+                               linewidth=2.0, edgecolor='red',
+                               facecolor='none', linestyle='--'))
+
+    def _build_material_map(self):
+        material_names = list(self.material_colors.keys())
+        material_map = np.zeros((self.height, self.width), dtype=int)
+        for _, row in self.df.iterrows():
+            try:
+                x = int(row['X'])
+                y = int(row['Y'])
+                name = str(row['Material'])
+            except Exception:
+                continue
+            if 0 <= x < self.width and 0 <= y < self.height:
+                material_map[y, x] = material_names.index(name) if name in material_names else 0
+        return material_names, material_map
+
+    def _build_legend(self):
+        legend_elements = []
+        for name, color in self.material_colors.items():
+            if self.state == 'discharged' and name == 'LiMetal':
+                continue
+            if name == 'Unknown':
+                continue
+            legend_elements.append(Patch(facecolor=color, label=disp_mat(name)))
+        legend_elements.append(Patch(facecolor=self.material_colors['Unknown'],
+                                     label=T['unknown']))
+        return legend_elements
+
+    def create_material_distribution_map(self, save_path=None):
+        material_names, material_map = self._build_material_map()
+        cmap = ListedColormap(list(self.material_colors.values()))
+        norm = BoundaryNorm(list(range(len(material_names) + 1)), cmap.N)
+        legend_elements = self._build_legend()
+
+        if self.rhoe_image is not None and self.rhoe_image.shape == (self.height, self.width):
+            fig, (ax_left, ax_right) = plt.subplots(1, 2, figsize=(16.5, 7.5))
+
+            # LEFT: Colored ρe image (jet) + cathode ROI highlight
+            rimg = np.nan_to_num(self.rhoe_image.astype(np.float64))
+            vmin = float(np.percentile(rimg, 2))
+            vmax = float(np.percentile(rimg, 98))
+            if vmax <= vmin:
+                vmax = vmin + 1e-6
+            im_left = ax_left.imshow(rimg, cmap='jet', vmin=vmin, vmax=vmax,
+                                     origin='upper', interpolation='bilinear')
+            ax_left.set_title(T['left_panel_title'].format(state=self.state_name),
+                              fontsize=13, fontweight='bold', pad=10)
+            ax_left.set_xlabel(T['x_pixel'])
+            ax_left.set_ylabel(T['y_pixel'])
+            self._draw_cathode_roi_highlight(ax_left)
+            cbar_left = fig.colorbar(im_left, ax=ax_left, fraction=0.046, pad=0.04)
+            cbar_left.set_label(T['cbar_rhoe'] + ' (e/cm³)')
+
+            # RIGHT: material identification result
+            ax_right.imshow(material_map, cmap=cmap, norm=norm, origin='upper',
+                            interpolation='nearest')
+            ax_right.set_title(T['right_panel_title'].format(state=self.state_name),
+                               fontsize=13, fontweight='bold', pad=10)
+            ax_right.set_xlabel(T['x_pixel'])
+            ax_right.set_ylabel(T['y_pixel'])
+            self._draw_roi(ax_right)
+            ax_right.legend(handles=legend_elements, bbox_to_anchor=(1.02, 1),
+                            loc='upper left', fontsize=8)
+
+            fig.suptitle(f'{self.state_name} — Cathode ROI & Material Identification',
+                         fontsize=15, fontweight='bold', y=1.01)
+            plt.tight_layout()
+
+        else:
+            fig, ax = plt.subplots(figsize=(8.5, 7.2))
+            ax.imshow(material_map, cmap=cmap, norm=norm, origin='upper',
+                      interpolation='nearest')
+            ax.set_title(T['mat_dist_title'].format(state=self.state_name),
+                         fontsize=14, fontweight='bold', pad=10)
+            ax.set_xlabel(T['x_pixel'])
+            ax.set_ylabel(T['y_pixel'])
+            self._draw_roi(ax)
+            ax.legend(handles=legend_elements, bbox_to_anchor=(1.02, 1),
+                      loc='upper left', fontsize=8)
+            plt.tight_layout()
+
+        if save_path:
+            fig.savefig(save_path, dpi=300, bbox_inches='tight', pad_inches=0.2)
+        return fig
+
+    def create_rhoe_zeff_analysis(self, save_path=None):
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
+        col = self.rhoe_col
+        df_valid = self.df[(self.df[col] > 0) & np.isfinite(self.df[col]) & np.isfinite(self.df['Zeff'])]
+
+        for material, color in self.material_colors.items():
+            if material == 'Unknown':
+                continue
+            if self.state == 'discharged' and material == 'LiMetal':
+                continue
+            mask = df_valid['Material'] == material
+            if mask.any():
+                ax1.scatter(df_valid.loc[mask, col], df_valid.loc[mask, 'Zeff'],
+                            c=[color], label=disp_mat(material), alpha=0.7, s=10)
+        ax1.set_xlabel('ρe (e/cm3)')
+        ax1.set_ylabel('Zeff')
+        ax1.set_title(T['rhoe_vs_zeff_mat'].format(state=self.state_name))
+        ax1.set_xscale('log')
+        ax1.grid(True, alpha=0.3)
+        ax1.legend(bbox_to_anchor=(1.05, 1), loc='upper left', fontsize=8)
+
+        counts = self.df[self.df['Material'] != 'Unknown']['Material'].value_counts()
+        if len(counts) > 0:
+            total = counts.sum()
+            labels = [disp_mat(l) for l in counts.index]
+            pct = counts.values / total * 100
+            colors_bar = [self.material_colors.get(l, (0.5, 0.5, 0.5)) for l in counts.index]
+            bars = ax2.bar(labels, pct, color=colors_bar)
+            ax2.set_title(T['material_pct'].format(state=self.state_name))
+            ax2.set_ylabel(T['percentage'])
+            ax2.tick_params(axis='x', rotation=45)
+            for b, v in zip(bars, pct):
+                ax2.text(b.get_x() + b.get_width() / 2, v + 0.5, f'{v:.1f}%',
+                         ha='center', va='bottom', fontsize=8)
+        else:
+            ax2.text(0.5, 0.5, T['no_mat'], ha='center', va='center', transform=ax2.transAxes)
+
+        plt.tight_layout()
+        if save_path:
+            fig.savefig(save_path, dpi=300, bbox_inches='tight', pad_inches=0.2)
+        return fig
+
+    def generate_statistical_report(self):
+        lines = []
+        lines.append('=' * 70)
+        lines.append(f'CT Material Analysis Report - {self.state_name}')
+        lines.append('=' * 70)
+        total = len(self.df)
+        lines.append(f'Cathode ROI Total Pixels: {total}')
+
+        if 'Material' in self.df.columns and total > 0:
+            lines.append('\nMaterial Distribution (Cathode ROI):')
+            stats = self.df['Material'].value_counts()
+            for mat, cnt in stats.items():
+                lines.append(f'  {disp_mat(mat):<15}: {cnt/total*100:6.1f}% ({cnt:6d} pixels)')
+
+        if 'Alpha' in self.df.columns:
+            va = self.df[(self.df['Alpha'] >= 0) & (self.df['Material'] != 'Unknown')]['Alpha']
+            if len(va) > 0:
+                lines.append('\nLithiation Degree Analysis:')
+                lines.append(f'  Average alpha (Li content): {va.mean():.4f} +/- {va.std():.4f}')
+                lines.append(f'  Average beta (MnO2 content): {1 - va.mean():.4f}')
+                lines.append(f'  Approximate formula: Li_{{{va.mean():.3f}}}MnO_{{{2*(1-va.mean()):.3f}}}')
+
+        report = '\n'.join(lines)
+        print(report)
+        return report
+
+    def comprehensive_analysis(self, csv_file, output_dir='analysis_results'):
+        if not self.load_material_data(csv_file):
+            return []
+        os.makedirs(output_dir, exist_ok=True)
+        base_name = os.path.splitext(os.path.basename(csv_file))[0]
+
+        figs = []
+        f1 = self.create_material_distribution_map(
+            os.path.join(output_dir, f'{base_name}_material_distribution.png'))
+        if f1 is not None:
+            figs.append(f1)
+        f2 = self.create_rhoe_zeff_analysis(
+            os.path.join(output_dir, f'{base_name}_rhoe_zeff_analysis.png'))
+        if f2 is not None:
+            figs.append(f2)
+
+        report = self.generate_statistical_report()
+        with open(os.path.join(output_dir, f'{base_name}_statistics.txt'),
+                  'w', encoding='utf-8') as f:
+            f.write(report)
+        return figs
+
+
+def build_global_material_library(fresh_rhoe_anchor, fresh_zeff_anchor,
+                                  disc_rhoe_anchor, disc_zeff_anchor):
+    lib = [dict(m) for m in MATERIALS]
+    lib[1]['pe'] = fresh_rhoe_anchor
+    lib[1]['zeff'] = fresh_zeff_anchor
+    for m in range(2, 12):
+        alpha = lib[m]['alpha']
+        lib[m]['pe'] = fresh_rhoe_anchor + alpha * (disc_rhoe_anchor - fresh_rhoe_anchor)
+        lib[m]['zeff'] = fresh_zeff_anchor + alpha * (disc_zeff_anchor - fresh_zeff_anchor)
+    lib[11]['pe'] = disc_rhoe_anchor
+    lib[11]['zeff'] = disc_zeff_anchor
+    return lib
+
+
+def build_material_analysis(state_name, rhoe, zeff, cathode_roi, out_dir, mats=None):
+    os.makedirs(out_dir, exist_ok=True)
+    H, W = rhoe.shape
+    ys, xs = roi_to_slice(cathode_roi, (H, W))
+    y0, y1 = ys.start, ys.stop - 1
+    x0, x1 = xs.start, xs.stop - 1
+
+    if mats is None:
+        mats = [dict(m) for m in MATERIALS]
+
+    is_fresh = (state_name == 'fresh')
+
+    material_idx_map = np.full((H, W), -1, dtype=int)
+    rows = []
+    assigned_total = 0
+
+    for yy in range(y0, y1 + 1):
+        for xx in range(x0, x1 + 1):
+            r = rhoe[yy, xx]
+            z = zeff[yy, xx]
+            valid_px = (r > 0 and r < 1e30 and z > 0 and z < 100)
+            idx = -1
+            if valid_px:
+                if is_fresh:
+                    idx = 1
+                else:
+                    best_d = 1e99
+                    best_idx = -1
+                    for m in range(2, 12):
+                        dr = (r - mats[m]['pe']) / 1e23
+                        dz = (z - mats[m]['zeff']) / 5.0
+                        d = math.sqrt(dr * dr + dz * dz)
+                        if d < best_d:
+                            best_d = d
+                            best_idx = m
+                    if best_d <= 3.0:
+                        idx = best_idx
+                    else:
+                        idx = -1
+
+            material_idx_map[yy, xx] = idx
+            if idx >= 0:
+                mat = mats[idx]
+                assigned_total += 1
+                rows.append({
+                    'X': xx, 'Y': yy,
+                    'Material': mat['name'],
+                    'rho_e': r, 'Zeff': z,
+                    'Alpha': mat['alpha'], 'Beta': mat['beta'],
+                    'rho_e_Ref': mat['pe'], 'Zeff_Ref': mat['zeff']
+                })
+            else:
+                rows.append({
+                    'X': xx, 'Y': yy,
+                    'Material': 'Unknown',
+                    'rho_e': r, 'Zeff': z,
+                    'Alpha': 0.0, 'Beta': 0.0,
+                    'rho_e_Ref': 0.0, 'Zeff_Ref': 0.0
+                })
+
+    df = pd.DataFrame(rows, columns=[
+        'X', 'Y', 'Material', 'rho_e', 'Zeff',
+        'Alpha', 'Beta', 'rho_e_Ref', 'Zeff_Ref'
+    ])
+    csv_path = os.path.join(out_dir, f'MaterialDistribution_{state_name}.csv')
+    df.to_csv(csv_path, index=False)
+
+    stats_rows = []
+    counts = df[df['Material'] != 'Unknown']['Material'].value_counts()
+    for mat_name, cnt in counts.items():
+        match = next((m for m in mats if m['name'] == mat_name), None)
+        if match:
+            stats_rows.append({
+                'Material': mat_name,
+                'rho_e_Ref': match['pe'], 'Zeff_Ref': match['zeff'],
+                'Alpha': match['alpha'], 'Beta': match['beta'],
+                'Count': int(cnt),
+                'Percentage': cnt / assigned_total * 100.0 if assigned_total > 0 else 0.0
+            })
+    pd.DataFrame(stats_rows).to_csv(
+        os.path.join(out_dir, f'MaterialStatistics_{state_name}.csv'), index=False)
+
+    print(f'\n=== Material Identification Results ({state_name}) ===')
+    for row in stats_rows:
+        print("  {:<15}: {:6.1f}% ({} px)".format(
+            disp_mat(row['Material']), row['Percentage'], row['Count']))
+
+    ppm_path = os.path.join(out_dir, f'MaterialMap_{state_name}.ppm')
+    with open(ppm_path, 'w') as f:
+        f.write(f'P3\n{W} {H}\n255\n')
+        for yy in range(H):
+            for xx in range(W):
+                idx = material_idx_map[yy, xx]
+                if idx >= 0:
+                    m = mats[idx]
+                    f.write(f"{m['r']} {m['g']} {m['b']} ")
+                else:
+                    f.write("200 200 200 ")
+            f.write('\n')
+
+    if not is_fresh:
+        lith_rows = []
+        for yy in range(y0, y1 + 1):
+            for xx in range(x0, x1 + 1):
+                idx = material_idx_map[yy, xx]
+                if idx >= 2:
+                    m = mats[idx]
+                    lith_rows.append({
+                        'X': xx, 'Y': yy,
+                        'rho_e': rhoe[yy, xx], 'Zeff': zeff[yy, xx],
+                        'Alpha': m['alpha'], 'Beta': m['beta'],
+                        'Material': m['name']
+                    })
+        if lith_rows:
+            ldf = pd.DataFrame(lith_rows)
+            ldf.to_csv(os.path.join(out_dir, f'lithiationAnalysis_{state_name}.csv'), index=False)
+            ldf[['Alpha', 'Beta', 'Material']].to_csv(
+                os.path.join(out_dir, f'lithiationScatter_{state_name}.csv'), index=False)
+            print(f"  Mean alpha={ldf['Alpha'].mean():.4f}, beta={ldf['Beta'].mean():.4f}")
+
+    np.save(os.path.join(out_dir, f'Rhoe_{state_name}.npy'), rhoe)
+    np.save(os.path.join(out_dir, f'Zeff_{state_name}.npy'), zeff)
+
+    return csv_path
+
+
+def main():
+    base_energy = read_energy_txt()
+    en, filenames, F_arr, G_arr = read_setting1_params()
+    if en is None or filenames is None:
+        print('Failed to read setting1.txt, exiting')
+        return
+    if len(filenames) == 0:
+        print('No file list in setting1.txt')
+        return
+
+    result_root = Path('result_py')
+    analysis_root = Path('analysis_results_py')
+    result_root.mkdir(exist_ok=True)
+    analysis_root.mkdir(exist_ok=True)
+
+    figs_to_show = []
+
+    print('\n' + '=' * 70)
+    print('Stage 0 — Raw loading and gain unification (fresh 99th percentile as reference)')
+    print('=' * 70)
+
+    state_raw = {}
+    state_high = {}
+
+    for state in STATES:
+        folder = state
+        if not os.path.isdir(folder):
+            print(f'[Skip] Folder not found: {folder}')
+            continue
+        try:
+            stack = load_raw_files_from_list(folder, filenames)
+        except Exception as e:
+            print(f'[Skip] {state} raw loading failed: {e}')
+            continue
+        K = min(stack.shape[0], len(F_arr), len(G_arr))
+        stack = stack[:K]
+        high = float(np.percentile(stack, GAIN_REF_PERCENTILE))
+        state_raw[state] = stack
+        state_high[state] = high
+        print(f"  {state:<16} raw {GAIN_REF_PERCENTILE}th = {high:.6g}")
+
+    if 'fresh' not in state_high:
+        print('Missing fresh state, cannot determine gain reference')
+        return
+
+    ref_high = state_high['fresh']
+    print(f'\nReference high value (fresh) = {ref_high:.6g}')
+
+    gains = {}
+    for state in list(state_raw.keys()):
+        gain = ref_high / state_high[state] if state_high[state] > 0 else 1.0
+        gains[state] = gain
+        state_raw[state] = state_raw[state] * gain
+        print(f"  {state:<16} gain={gain:.4f} -> corrected high ~ {ref_high:.6g}")
+
+    state_cache = {}
+    for state in list(state_raw.keys()):
+        print('\n' + '=' * 70)
+        print(f'Stage 1 — {state}: ρe/Zeff / alignment / 4-ROI selection')
+        print('=' * 70)
+
+        stack = state_raw[state]
+        K = stack.shape[0]
+        F_use = F_arr[:K]
+        G_use = G_arr[:K]
+
+        rhoe, zeff = compute_rhoe_zeff(stack, F_use, G_use)
+
+        adjuster = RhoeAdjuster(rhoe, title=f'{state} - {T["pe_adj_title"]}')
+        angle, shift_x, shift_y = adjuster.show()
+
+        rhoe_adj = apply_transformations(rhoe, angle, shift_x, shift_y)
+        zeff_adj = apply_transformations(zeff, angle, shift_x, shift_y)
+
+        out_dir = result_root / state
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        fig_pz = show_rhoe_zeff(rhoe_adj, zeff_adj, state, str(out_dir))
+        figs_to_show.append(fig_pz)
+
+        rois = select_multi_rois_interactive(rhoe_adj, state)
+        if rois is None:
+            print(f'[Skip] {state}: no ROI selected')
+            continue
+
+        cathode_roi = rois.get('cathode')
+        if cathode_roi is None:
+            print(f'[Skip] {state}: no Cathode ROI selected')
+            continue
+
+        mean_rhoe, mean_zeff = roi_mean_rhoe_zeff(rhoe_adj, zeff_adj, cathode_roi)
+        if mean_rhoe is not None:
+            print(f'{state} Cathode ROI mean: rho_e={mean_rhoe:.3e}, Zeff={mean_zeff:.3f}')
+        else:
+            print(f'{state} Cathode ROI mean: invalid')
+
+        roi_stats = {}
+        for k, v in rois.items():
+            mr, mz = roi_mean_rhoe_zeff(rhoe_adj, zeff_adj, v)
+            roi_stats[k] = {'rhoe': mr, 'zeff': mz, 'roi': v}
+            if mr is not None:
+                print(f'  {k:<10} mean rho_e={mr:.3e}, Zeff={mz:.3f}')
+
+        state_cache[state] = {
+            'rhoe': rhoe_adj,
+            'zeff': zeff_adj,
+            'rois': rois,
+            'cathode_roi': cathode_roi,
+            'roi_stats': roi_stats,
+            'mean_rhoe': mean_rhoe,
+            'mean_zeff': mean_zeff,
+        }
+
+    if 'fresh' not in state_cache or 'discharged-80h' not in state_cache:
+        print('Missing fresh or discharged-80h, cannot build global material library')
+        return
+
+    fresh_rhoe = state_cache['fresh']['mean_rhoe']
+    fresh_ze = state_cache['fresh']['mean_zeff']
+    disc_rhoe = state_cache['discharged-80h']['mean_rhoe']
+    disc_ze = state_cache['discharged-80h']['mean_zeff']
+
+    print('\n=== Global physical anchors ===')
+    print(f'alpha=0 (MnO2)    : fresh         rho_e={fresh_rhoe:.3e}, Zeff={fresh_ze:.3f}')
+    print(f'alpha=1 (LiMnO2)  : discharged-80h rho_e={disc_rhoe:.3e}, Zeff={disc_ze:.3f}')
+
+    print('\n=== State-to-state rho_e ratio check ===')
+    for st, info in state_cache.items():
+        if info['mean_rhoe'] and fresh_rhoe:
+            ratio = info['mean_rhoe'] / fresh_rhoe
+            print(f"  {st:<16} rho_e ratio={ratio:.3f}  Zeff={info['mean_zeff']:.3f}")
+
+    global_lib = build_global_material_library(fresh_rhoe, fresh_ze, disc_rhoe, disc_ze)
+
+    summary_rows = []
+    for state in STATES:
+        if state not in state_cache:
+            continue
+        info = state_cache[state]
+        print('\n' + '=' * 70)
+        print(f'Stage 2 — {state}: Cathode material identification + color scatter')
+        print('=' * 70)
+
+        out_dir = result_root / state
+        ana_dir = analysis_root / state
+        ana_dir.mkdir(parents=True, exist_ok=True)
+
+        csv_path = build_material_analysis(
+            state, info['rhoe'], info['zeff'], info['cathode_roi'],
+            str(out_dir), mats=global_lib)
+
+        df = pd.read_csv(csv_path)
+        va = df[(df['Alpha'] >= 0) & (df['Material'] != 'Unknown')]['Alpha']
+        mean_alpha = float(va.mean()) if len(va) > 0 else float('nan')
+
+        summary_rows.append({
+            'state': state,
+            'gain': gains.get(state, 1.0),
+            'mean_rhoe': info['mean_rhoe'],
+            'mean_zeff': info['mean_zeff'],
+            'mean_alpha': mean_alpha,
+            'n_matched': int((df['Material'] != 'Unknown').sum()),
+            'n_total': int(len(df))
+        })
+
+        analyzer = CTMaterialAnalyzer(
+            info['rhoe'].shape[1], info['rhoe'].shape[0], state,
+            info['cathode_roi'],
+            rhoe_image=info['rhoe'],
+            zeff_image=info['zeff'])
+        mat_figs = analyzer.comprehensive_analysis(csv_path, str(ana_dir))
+        for f in mat_figs:
+            figs_to_show.append(f)
+
+        scatter_path = os.path.join(str(ana_dir), f'ColorScatter_{state}.png')
+        fig_sc = create_color_scatter_plot(info['rhoe'], info['zeff'],
+                                           info['rois'], state, scatter_path)
+        figs_to_show.append(fig_sc)
+
+    if summary_rows:
+        df_sum = pd.DataFrame(summary_rows)
+        print('\n' + '=' * 70)
+        print('Cross-state summary:')
+        print('=' * 70)
+        print(df_sum.to_string(index=False))
+
+        fig, axes = plt.subplots(1, 3, figsize=(18, 5))
+
+        axes[0].plot(df_sum['state'], df_sum['mean_alpha'], 'o-', color='tab:blue')
+        axes[0].set_title(T['summary_alpha_title'])
+        axes[0].set_ylabel(T['mean_alpha'])
+        axes[0].grid(True, alpha=0.3)
+        axes[0].tick_params(axis='x', rotation=30)
+
+        axes[1].plot(df_sum['state'], df_sum['mean_rhoe'], 'o-', color='tab:red')
+        axes[1].set_ylabel(T['mean_rhoe'])
+        axes[1].set_title(T['summary_rhoe_title'])
+        axes[1].grid(True, alpha=0.3)
+        axes[1].tick_params(axis='x', rotation=30)
+
+        axes[2].plot(df_sum['state'], df_sum['mean_zeff'], 'o-', color='tab:green')
+        axes[2].set_ylabel(T['mean_zeff'])
+        axes[2].set_title(T['summary_zeff_title'])
+        axes[2].grid(True, alpha=0.3)
+        axes[2].tick_params(axis='x', rotation=30)
+
+        plt.tight_layout()
+        sum_path = result_root / 'cross_state_summary.png'
+        fig.savefig(sum_path, dpi=300, bbox_inches='tight', pad_inches=0.2)
+        print(f'Cross-state summary saved: {sum_path}')
+        df_sum.to_csv(result_root / 'cross_state_summary.csv', index=False)
+        figs_to_show.append(fig)
+
+    print('\nAll states processed.')
+    if figs_to_show:
+        print('Close figure windows to exit (Ctrl+C also works).')
+        try:
+            plt.show(block=True)
+        except KeyboardInterrupt:
+            print('\n[Interrupted]')
+
+
+if __name__ == '__main__':
+    main()
